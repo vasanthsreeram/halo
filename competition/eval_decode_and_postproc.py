@@ -22,11 +22,15 @@ from competition.eval_diarization_stt import (
 )
 
 PURE_TAG_RE = re.compile(r"^(?:filllaugh|fill|laugh|unknown|inaudible|unk|\s)+$", re.IGNORECASE)
+ONE_WORD_BC = frozenset(
+    {"yeah", "yep", "yes", "um", "uh", "mm", "mmm", "hmm", "okay", "ok", "oh", "ba", "mhm"}
+)
 
 
 def postprocess_predictions(raw_text: str, duration_sec: float, *, strip_pure_tags: bool = True, dedup_loops: bool = True) -> list[dict]:
     segs = []
     seen_recent: list[tuple[str, str]] = []
+    last_seg_idx_by_spk: dict[str, int] = {}
     for line in (raw_text or "").splitlines():
         line = line.strip()
         if not line:
@@ -42,19 +46,31 @@ def postprocess_predictions(raw_text: str, duration_sec: float, *, strip_pure_ta
             continue
         spk = spk_tag.lower() if spk_tag else f"spk{spk_num}"
         t0 = float(t0_s) if t0_s is not None else 0.0
+        if t0 >= duration_sec - 0.05:
+            continue
+        t0 = max(0.0, t0)
         t1 = float(t1_s) if t1_s is not None else duration_sec
-        t0 = max(0.0, min(duration_sec, t0))
         if t1 <= t0:
             est_dur = max(0.3, min(4.0, 0.28 * len(clean.split())))
             t1 = min(duration_sec, t0 + est_dur)
-        t1 = max(t0 + 0.1, min(duration_sec, t1))
+        t1 = min(duration_sec, max(t0 + 0.1, t1))
         if dedup_loops:
+            prev_idx = last_seg_idx_by_spk.get(spk)
+            if (
+                prev_idx is not None
+                and clean in ONE_WORD_BC
+                and segs[prev_idx]["text"] == clean
+                and 0.0 <= (t0 - segs[prev_idx]["end"]) <= 0.10 + 1e-6
+            ):
+                segs[prev_idx]["end"] = max(segs[prev_idx]["end"], t1)
+                continue
             key = (spk, clean)
             if len(seen_recent) >= 2 and seen_recent[-1] == key and seen_recent[-2] == key:
                 continue
             if seen_recent and seen_recent[-1] == key and segs and abs(t0 - segs[-1]["start"]) < 0.8:
                 continue
             seen_recent.append(key)
+        last_seg_idx_by_spk[spk] = len(segs)
         segs.append({"start": t0, "end": t1, "speaker": spk, "text": clean})
     if not segs:
         return parse_predicted_segments(raw_text, duration_sec)

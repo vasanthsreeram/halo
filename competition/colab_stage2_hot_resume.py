@@ -19,12 +19,196 @@ import numpy as np
 import torch
 from datasets import load_dataset
 from peft import PeftModel
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForMultimodalLM, AutoProcessor, Trainer, TrainingArguments
 
 sys.path.insert(0, "/content/halo-work")
 from competition.eval_diarization_stt import decode_wav_bytes
 
 TAG_RE = re.compile(r"\b(filllaugh|fill|laugh|unknown|inaudible)\b", re.IGNORECASE)
+RESP_MARKER = "<|turn>model\n"
+SPK_SPAN_RE = re.compile(r"<spk(\d+)>")
+TIME_SPAN_RE = re.compile(r"\[(\d+\.\d+)-(\d+\.\d+)\]")
+
+
+def _reconstruct_token_offsets(tokenizer, text: str, token_ids: list[int]) -> list[tuple[int, int]]:
+    """Fallback char-offset mapper for slow tokenizers that do not support return_offsets_mapping."""
+    offsets: list[tuple[int, int]] = []
+    cursor = 0
+    for tid in token_ids:
+        piece = tokenizer.decode([tid], skip_special_tokens=False)
+        if not piece:
+            offsets.append((cursor, cursor))
+            continue
+        found = text.find(piece, cursor)
+        if found < 0:
+            stripped = piece.lstrip()
+            found = text.find(stripped, cursor) if stripped else -1
+            if found >= 0:
+                piece = stripped
+        if found >= 0:
+            end = found + len(piece)
+            offsets.append((found, end))
+            cursor = end
+        else:
+            offsets.append((cursor, cursor))
+    return offsets
+
+
+def compute_span_loss_weights(
+    full_text: str,
+    seq_ids: list[int],
+    labels_row: torch.Tensor,
+    start_idx: int,
+    tokenizer,
+    resp_marker: str = RESP_MARKER,
+    resp_ids: list[int] | None = None,
+    *,
+    is_audio: bool,
+    speaker_weight: float = 1.0,
+    time_weight: float = 1.0,
+) -> torch.Tensor:
+    """Build position-aware per-token loss weights aligned with labels_row.
+
+    - Strictly 1.0 everywhere for all non-audio / GSM8K rows.
+    - On audio rows, assigns speaker_weight ONLY to speaker-ID digit tokens inside `<spk(\\d+)>`
+      (never `<`, `spk`, `>`) and time_weight ONLY to numeric timestamp chars inside
+      `[(\\d+\\.\\d+)-(\\d+\\.\\d+)]` (never `[`, `]`, `-`), mapped via verified offset alignment
+      onto the assistant response suffix where `labels_row != -100`.
+    """
+    seq_len = int(labels_row.shape[0])
+    weights = torch.ones(seq_len, dtype=torch.float32)
+    if (not is_audio) or (speaker_weight <= 1.0 and time_weight <= 1.0) or start_idx >= seq_len:
+        return weights
+
+    marker_pos = full_text.rfind(resp_marker)
+    if marker_pos < 0:
+        return weights
+
+    max_avail = seq_len - start_idx
+    n_valid = 0
+    while n_valid < max_avail and int(labels_row[start_idx + n_valid].item()) != -100:
+        n_valid += 1
+    if n_valid == 0:
+        return weights
+
+    candidates = [
+        (full_text[marker_pos:], len(resp_marker), resp_ids),
+        (full_text[marker_pos + len(resp_marker) :], 0, None),
+    ]
+    aligned_text: str | None = None
+    aligned_char_start = 0
+    aligned_offsets: list[tuple[int, int]] | None = None
+    aligned_len = 0
+
+    for chunk_text, char_start, cand_resp_ids in candidates:
+        try:
+            enc = tokenizer(chunk_text, add_special_tokens=False, return_offsets_mapping=True)
+            chunk_ids = list(enc["input_ids"])
+            offsets = [(int(a), int(b)) for a, b in enc["offset_mapping"]]
+        except (NotImplementedError, TypeError):
+            chunk_ids = list(tokenizer.encode(chunk_text, add_special_tokens=False))
+            offsets = _reconstruct_token_offsets(tokenizer, chunk_text, chunk_ids)
+
+        tok_offset: int | None = 0 if char_start == 0 else None
+        if tok_offset is None and cand_resp_ids:
+            m_len = len(cand_resp_ids)
+            for pos in range(len(chunk_ids) - m_len + 1):
+                if chunk_ids[pos : pos + m_len] == cand_resp_ids:
+                    tok_offset = pos + m_len
+                    break
+        if tok_offset is None:
+            for pos, (cs, ce) in enumerate(offsets):
+                if ce > cs and cs >= char_start:
+                    tok_offset = pos
+                    break
+        if tok_offset is None:
+            continue
+
+        resp_tok_ids = chunk_ids[tok_offset:]
+        resp_offsets = offsets[tok_offset:]
+        check_len = min(n_valid, len(resp_tok_ids))
+        if check_len > 0 and resp_tok_ids[:check_len] == seq_ids[start_idx : start_idx + check_len]:
+            aligned_text = chunk_text
+            aligned_char_start = char_start
+            aligned_offsets = resp_offsets
+            aligned_len = check_len
+            break
+
+    if aligned_text is None or aligned_offsets is None:
+        return weights
+
+    spk_spans: list[tuple[int, int]] = (
+        [m.span(1) for m in SPK_SPAN_RE.finditer(aligned_text, aligned_char_start)]
+        if speaker_weight > 1.0
+        else []
+    )
+    time_spans: list[tuple[int, int]] = []
+    if time_weight > 1.0:
+        for m in TIME_SPAN_RE.finditer(aligned_text, aligned_char_start):
+            time_spans.append(m.span(1))
+            time_spans.append(m.span(2))
+
+    if not spk_spans and not time_spans:
+        return weights
+
+    for j in range(aligned_len):
+        tok_s, tok_e = aligned_offsets[j]
+        if tok_e <= tok_s:
+            continue
+        if any(tok_s < s1 and tok_e > s0 for s0, s1 in spk_spans):
+            weights[start_idx + j] = float(speaker_weight)
+        elif any(tok_s < s1 and tok_e > s0 for s0, s1 in time_spans):
+            weights[start_idx + j] = float(time_weight)
+    return weights
+
+
+def _weighted_ce_chunk(
+    c_logits_bf16: torch.Tensor,
+    c_labels: torch.Tensor,
+    c_weights: torch.Tensor,
+) -> torch.Tensor:
+    valid = c_labels != -100
+    flat_logits = c_logits_bf16[valid].float()
+    per_tok = torch.nn.functional.cross_entropy(flat_logits, c_labels[valid], reduction="none")
+    return (per_tok * c_weights[valid].to(dtype=torch.float32)).sum()
+
+
+def compute_chunked_weighted_ce(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    loss_weights: torch.Tensor,
+    chunk_size: int = 128,
+) -> torch.Tensor:
+    """Compute position-weighted causal-LM cross-entropy in 128-token chunks (<250 MB peak extra VRAM)."""
+    seq_len = logits.shape[1] - 1
+    if seq_len <= 0:
+        return logits.sum() * 0.0
+    if loss_weights.device != logits.device:
+        loss_weights = loss_weights.to(logits.device)
+    loss_sum = logits.new_zeros((), dtype=torch.float32)
+    weight_sum = logits.new_zeros((), dtype=torch.float32)
+    has_valid = False
+    use_ckpt = logits.requires_grad
+    for b in range(logits.shape[0]):
+        for s in range(0, seq_len, chunk_size):
+            e = min(seq_len, s + chunk_size)
+            c_labels = labels[b, s + 1 : e + 1]
+            valid = c_labels != -100
+            if not bool(valid.any()):
+                continue
+            has_valid = True
+            c_logits = logits[b, s:e, :]
+            c_weights = loss_weights[b, s + 1 : e + 1]
+            if use_ckpt:
+                chunk_loss = checkpoint(_weighted_ce_chunk, c_logits, c_labels, c_weights, use_reentrant=False)
+            else:
+                chunk_loss = _weighted_ce_chunk(c_logits, c_labels, c_weights)
+            loss_sum = loss_sum + chunk_loss
+            weight_sum = weight_sum + c_weights[valid].to(dtype=torch.float32).sum()
+    if not has_valid:
+        return logits.sum() * 0.0
+    return loss_sum / weight_sum.clamp(min=1.0)
 
 
 def clean_target(txt: str) -> str:
@@ -114,8 +298,18 @@ def main():
     parser.add_argument("--save-steps", type=int, default=300)
     parser.add_argument("--strip-tags", action="store_true", default=False)
     parser.add_argument("--hard-libri-cap", type=int, default=2200)
-    parser.add_argument("--speaker-weight", type=float, default=1.0, help="Upweight <spkN> tokens in CE loss (e.g. 3.0)")
-    parser.add_argument("--time-weight", type=float, default=1.0, help="Upweight [SS.S-EE.E] timestamp tokens in CE loss (e.g. 1.8)")
+    parser.add_argument(
+        "--speaker-weight",
+        type=float,
+        default=1.0,
+        help="Position-aware CE weight for <spkN> speaker-ID digits on audio rows (default 1.0; Wave-3 recommended: 2.5)",
+    )
+    parser.add_argument(
+        "--time-weight",
+        type=float,
+        default=1.0,
+        help="Position-aware CE weight for [SS.S-EE.E] timestamp numeric chars on audio rows (default 1.0; Wave-3 recommended: 1.3)",
+    )
     parser.add_argument("--lab-dir", type=Path, default=Path("/content/halo_lab"))
     parser.add_argument("--lab-out-json", type=Path, default=None)
     parser.add_argument("--skip-lab-eval", action="store_true", default=False)
@@ -130,7 +324,7 @@ def main():
 
     processor = AutoProcessor.from_pretrained("google/gemma-4-E2B-it")
     processor.tokenizer.padding_side = "right"
-    resp_ids = processor.tokenizer.encode("<|turn>model\n", add_special_tokens=False)
+    resp_ids = processor.tokenizer.encode(RESP_MARKER, add_special_tokens=False)
 
     raw_ds = load_dataset("parquet", data_files=f"{args.train_parquet_dir}/*.parquet", split="train")
     rng = random.Random(args.seed)
@@ -219,20 +413,24 @@ def main():
         fused=True,
     )
 
+    use_weighted_loss = (args.speaker_weight > 1.0) or (args.time_weight > 1.0)
+
     def make_collate(is_train: bool):
         def collate(examples):
-            texts, audios = [], []
+            texts, audios, row_is_audio = [], [], []
             has_any_audio = False
             for ex in examples:
                 msgs = json.loads(ex["messages"]) if isinstance(ex["messages"], str) else ex["messages"]
+                is_aud = bool(ex.get("audios"))
+                row_is_audio.append(is_aud)
                 new_msgs = []
                 for m in msgs:
-                    if m["role"] == "assistant" and args.strip_tags and ex["audios"]:
+                    if m["role"] == "assistant" and args.strip_tags and is_aud:
                         new_msgs.append({"role": "assistant", "content": clean_target(m["content"])})
                     else:
                         new_msgs.append(m)
                 texts.append(processor.apply_chat_template(new_msgs, tokenize=False, add_generation_prompt=False))
-                if ex["audios"]:
+                if is_aud:
                     wav = decode_wav_bytes(ex["audios"][0])
                     if is_train:
                         wav = augment_waveform_zero_shift(wav)
@@ -258,6 +456,7 @@ def main():
                 if "token_type_ids" in batch:
                     batch["token_type_ids"] = batch["token_type_ids"][:, :1536]
             labels = batch["input_ids"].clone()
+            loss_weights = torch.ones_like(labels, dtype=torch.float32)
             pad_id = processor.tokenizer.pad_token_id
             for i in range(labels.shape[0]):
                 seq = labels[i].tolist()
@@ -268,27 +467,35 @@ def main():
                 labels[i, :start_idx] = -100
                 if pad_id is not None:
                     labels[i, labels[i] == pad_id] = -100
+                if row_is_audio[i] and use_weighted_loss:
+                    loss_weights[i] = compute_span_loss_weights(
+                        texts[i],
+                        seq,
+                        labels[i],
+                        start_idx,
+                        processor.tokenizer,
+                        resp_marker=RESP_MARKER,
+                        resp_ids=resp_ids,
+                        is_audio=True,
+                        speaker_weight=args.speaker_weight,
+                        time_weight=args.time_weight,
+                    )
             batch["labels"] = labels
+            batch["loss_weights"] = loss_weights
             return batch
 
         return collate
 
-    use_weighted_loss = (args.speaker_weight > 1.0) or (args.time_weight > 1.0)
-    weight_lut: torch.Tensor | None = None
-    if use_weighted_loss:
-        vocab_n = max(len(processor.tokenizer), int(model.config.get_text_config().vocab_size))
-        lut = torch.ones(vocab_n, dtype=torch.float32)
-        for spk_i in range(1, 11):
-            for tid in processor.tokenizer.encode(f"<spk{spk_i}>", add_special_tokens=False):
-                if tid < vocab_n:
-                    lut[tid] = args.speaker_weight
-        for sym in ("[", "]", ".", "-"):
-            for tid in processor.tokenizer.encode(sym, add_special_tokens=False):
-                if tid < vocab_n and lut[tid] == 1.0:
-                    lut[tid] = args.time_weight
-        weight_lut = lut.to("cuda")
-
     class DualCollatorTrainer(Trainer):
+        def __init__(self, *trainer_args, weighted_loss: bool = False, **trainer_kwargs):
+            super().__init__(*trainer_args, **trainer_kwargs)
+            self.weighted_loss = weighted_loss
+            if self.weighted_loss:
+                # Custom weighted CE returns a per-microbatch mean rather than normalizing by global
+                # num_items_in_batch; disabling model_accepts_loss_kwargs ensures HF Trainer divides
+                # cleanly by gradient_accumulation_steps (prevents silent ga-times gradient amplification).
+                self.model_accepts_loss_kwargs = False
+
         def get_eval_dataloader(self, eval_dataset=None):
             orig = self.data_collator
             self.data_collator = make_collate(is_train=False)
@@ -298,22 +505,14 @@ def main():
                 self.data_collator = orig
 
         def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-            if weight_lut is None or not model.training:
-                return super().compute_loss(model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch)
+            loss_weights = inputs.pop("loss_weights", None)
+            if (not self.weighted_loss) or loss_weights is None or (not model.training):
+                return super().compute_loss(
+                    model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+                )
             labels = inputs.get("labels")
             outputs = model(**{k: v for k, v in inputs.items() if k != "labels"})
-            logits = outputs.logits[:, :-1, :].contiguous()
-            shift_labels = labels[:, 1:].contiguous()
-            flat_labels = shift_labels.view(-1)
-            valid = flat_labels != -100
-            if not valid.any():
-                loss = logits.sum() * 0.0
-                return (loss, outputs) if return_outputs else loss
-            flat_logits = logits.view(-1, logits.shape[-1])[valid]
-            valid_labels = flat_labels[valid]
-            per_tok = torch.nn.functional.cross_entropy(flat_logits.float(), valid_labels, reduction="none")
-            weights = weight_lut[valid_labels]
-            loss = (per_tok * weights).sum() / weights.sum().clamp(min=1.0)
+            loss = compute_chunked_weighted_ce(outputs.logits, labels, loss_weights, chunk_size=128)
             return (loss, outputs) if return_outputs else loss
 
     train_args = TrainingArguments(
@@ -347,9 +546,11 @@ def main():
         if tr_ds[probe_i]["audios"]:
             sb = sanity_collator([tr_ds[probe_i]])
             n_aud_toks = int((sb["input_ids"][0] == 258881).sum().item())
+            n_weighted = int((sb["loss_weights"][0] > 1.0).sum().item()) if "loss_weights" in sb else 0
             feat_shape = tuple(sb["input_features"].shape) if "input_features" in sb else None
             sys.stdout.write(
-                f"AUDIO_SANITY_PASS seq_len={sb['input_ids'].shape[1]} audio_tokens={n_aud_toks} input_features={feat_shape}\n"
+                f"AUDIO_SANITY_PASS seq_len={sb['input_ids'].shape[1]} audio_tokens={n_aud_toks} "
+                f"weighted_tokens={n_weighted} input_features={feat_shape}\n"
             )
             sys.stdout.flush()
             assert n_aud_toks >= 50, f"AUDIO TRUNCATION BUG DETECTED: only {n_aud_toks} audio tokens!"
@@ -362,6 +563,7 @@ def main():
         eval_dataset=ev_ds,
         data_collator=make_collate(is_train=True),
         optimizers=(optimizer, None),
+        weighted_loss=use_weighted_loss,
     )
 
     resume_ckpt = find_latest_hf_checkpoint(args.out_dir)

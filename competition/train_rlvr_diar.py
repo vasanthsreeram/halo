@@ -1,4 +1,4 @@
-"""Verifiable-Reward RL (MCAR v2 + Anchored Greedy Dr.GRPO) for joint overlapping speaker diarisation and STT on Gemma 4 E2B.
+"""Verifiable-Reward RL (MCAR v3 + Anchored Greedy Dr.GRPO) for joint overlapping speaker diarisation and STT on Gemma 4 E2B.
 
 Upgrades over v1:
 - Zero-OOM memory layout: gradient checkpointing on backward pass (disabled during rollout generate()),
@@ -37,12 +37,33 @@ from competition.eval_diarization_stt import (
     LINE_RE,
     _is_peft_adapter,
     decode_wav_bytes,
+    normalize_text,
     parse_predicted_segments,
     score_clip,
     word_edit_distance,
 )
 
 MARKUP_LEAK_RE = re.compile(r"\b(filllaugh|fill|laugh|unknown|inaudible)\b", re.IGNORECASE)
+PURE_BC = frozenset(
+    {
+        "yeah",
+        "yep",
+        "yes",
+        "um",
+        "uh",
+        "mm",
+        "mmm",
+        "hmm",
+        "mm hmm",
+        "okay",
+        "ok",
+        "oh",
+        "oh yeah",
+        "ba",
+        "mhm",
+        "uh huh",
+    }
+)
 
 
 def longest_error_burst(ref_words: list[str], hyp_words: list[str]) -> int:
@@ -96,7 +117,6 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
     tcp_wer = sc["tcp_edits"] / max(1.0, float(sc["ref_words"]))
     der = sc["der_num"] / max(1.0, float(sc["der_den"]))
     cnt_exact = float(sc["count_exact"])
-    cnt_err = float(sc["count_abs_err"])
 
     ref_by_spk: dict[str, list[dict]] = defaultdict(list)
     hyp_by_spk: dict[str, list[dict]] = defaultdict(list)
@@ -133,7 +153,10 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
     lines = [ln.strip() for ln in (pred_text or "").splitlines() if ln.strip()]
     bad_time_order = 0
     if lines:
-        norm_lines = [re.sub(r"\s+", " ", ln.lower()) for ln in lines]
+        norm_lines = [
+            re.sub(r"\s+", " ", re.sub(r"^\s*\[[^\]]+\]\s*", "", ln.lower())).strip()
+            for ln in lines
+        ]
         dup_ratio = 1.0 - (len(set(norm_lines)) / len(norm_lines))
         fmt_matches = 0
         for ln in lines:
@@ -154,13 +177,41 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
     hyp_leaks = len(MARKUP_LEAK_RE.findall(pred_text or ""))
     spurious_leaks = max(0, hyp_leaks - ref_leaks)
 
+    # GT-relative pure-backchannel spam & over-segmentation penalty
+    ref_pbc = sum(1 for s in ref_segs if normalize_text(s["text"]) in PURE_BC)
+    hyp_pbc = sum(1 for s in hyp_segs if normalize_text(s["text"]) in PURE_BC)
+    excess_pbc = max(0, hyp_pbc - ref_pbc)
+
+    bc_rep_hits = 0
+    last_bc: dict[str, tuple[str, float]] = {}
+    for s in hyp_segs:
+        spk = s["speaker"]
+        nt = normalize_text(s["text"])
+        if nt in PURE_BC:
+            prev = last_bc.get(spk)
+            if prev is not None and prev[0] == nt and (float(s["start"]) - prev[1]) <= 1.5:
+                bc_rep_hits += 1
+            last_bc[spk] = (nt, float(s["end"]))
+        else:
+            last_bc.pop(spk, None)
+
+    excess_turn_ratio = max(0.0, (len(hyp_segs) / max(1.0, float(len(ref_segs)))) - 1.25)
+    r_bc_seg = (
+        -0.06 * min(6, excess_pbc)
+        - 0.10 * min(4, bc_rep_hits)
+        - 0.18 * min(1.0, excess_turn_ratio)
+    )
+
+    over_cnt = max(0, len(hyp_spks) - len(ref_spks))
+    under_cnt = max(0, len(ref_spks) - len(hyp_spks))
+
     r_sem = 0.85 * math.exp(-1.2 * cp_wer) + 0.25 * math.exp(-1.2 * tcp_wer)
     r_der = 0.60 * max(0.0, 1.0 - der)
     r_time = 0.25 * (float(np.mean(time_scores)) if time_scores else 0.0)
-    r_cnt = 0.32 * cnt_exact - 0.15 * min(4.0, cnt_err)
+    r_cnt = 0.32 * cnt_exact - 0.24 * min(4.0, float(over_cnt)) - 0.12 * min(4.0, float(under_cnt))
     r_burst = -0.06 * max(0, max_burst - 2)
     r_logic = -0.45 * dup_ratio - 0.15 * min(3, bad_time_order) - 0.18 * min(4, spurious_leaks) + 0.10 * fmt_ratio
-    reward = r_sem + r_der + r_time + r_cnt + r_burst + r_logic
+    reward = r_sem + r_der + r_time + r_cnt + r_burst + r_logic + r_bc_seg
     return float(reward), {
         "cp_wer": cp_wer,
         "tcp_wer": tcp_wer,
@@ -168,6 +219,8 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
         "count_exact": cnt_exact,
         "max_burst": max_burst,
         "leak_hits": spurious_leaks,
+        "excess_pbc": excess_pbc,
+        "bc_rep_hits": bc_rep_hits,
         "reward": reward,
     }
 
@@ -281,17 +334,29 @@ def _find_latest_checkpoint(out_dir: Path) -> Path | None:
     return ckpts[-1][1]
 
 
-def _build_curriculum_pool(ds, seed: int, real_meeting_ratio: float) -> list[int]:
+def _build_curriculum_pool(
+    ds,
+    seed: int,
+    real_meeting_ratio: float,
+    real_single_ratio: float = 0.12,
+) -> list[int]:
     real_hard: list[int] = []
     real_std: list[int] = []
+    real_single: list[int] = []
     synth_multi: list[int] = []
     for idx in range(len(ds)):
         meta = json.loads(ds[idx]["meta"])
         src = meta.get("source", "")
-        if src == "gsm8k_retention" or meta.get("num_speakers", 0) < 2:
+        n_spk = int(meta.get("num_speakers", 0))
+        if src == "gsm8k_retention":
+            continue
+        if src == "ami_sdm" and n_spk == 1:
+            real_single.append(idx)
+            continue
+        if n_spk < 2:
             continue
         if src in ("ami_sdm", "notsofar_sc"):
-            if meta.get("num_overlaps", 0) >= 1 or meta.get("num_speakers", 0) >= 3:
+            if meta.get("num_overlaps", 0) >= 1 or n_spk >= 3:
                 real_hard.append(idx)
             else:
                 real_std.append(idx)
@@ -301,9 +366,25 @@ def _build_curriculum_pool(ds, seed: int, real_meeting_ratio: float) -> list[int
     rng = random.Random(seed)
     rng.shuffle(real_hard)
     rng.shuffle(real_std)
+    rng.shuffle(real_single)
     rng.shuffle(synth_multi)
 
-    real_pool = real_hard + real_std
+    real_multi = real_hard + real_std
+    if real_multi and real_single:
+        # Mix ~12% of the real pool from 1-speaker AMI SDM clean clips to prevent 1->2 phantom splits
+        real_total = max(len(real_multi), int(round(len(real_multi) / max(1e-6, 1.0 - real_single_ratio))))
+        real_pool: list[int] = []
+        mi = 0
+        s1i = 0
+        for _ in range(real_total):
+            if rng.random() < real_single_ratio:
+                real_pool.append(real_single[s1i % len(real_single)])
+                s1i += 1
+            else:
+                real_pool.append(real_multi[mi % len(real_multi)])
+                mi += 1
+    else:
+        real_pool = real_multi + real_single
     if not real_pool:
         return synth_multi
     if not synth_multi:
@@ -404,7 +485,7 @@ def main():
 
     audio_indices = _build_curriculum_pool(ds, args.seed, args.real_meeting_ratio)
     sys.stdout.write(
-        f"MCAR_DRGRPO_V2_POOL n={len(audio_indices)} / {len(ds)} "
+        f"MCAR_DRGRPO_V3_POOL n={len(audio_indices)} / {len(ds)} "
         f"clips_per_step={args.clips_per_step} G={args.group_size} mb={args.micro_batch_size} "
         f"greedy_anchor={args.greedy_anchor} grad_ckpt={args.grad_ckpt} real_ratio={args.real_meeting_ratio}\n"
     )
