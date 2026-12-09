@@ -535,7 +535,6 @@ def main():
                     max_new_tokens=args.max_new_tokens,
                     do_sample=False,
                     repetition_penalty=1.10,
-                    no_repeat_ngram_size=6,
                     eos_token_id=eos_ids,
                 )
             greedy_comps = g_out[:, uniq_plen:].cpu()
@@ -551,7 +550,6 @@ def main():
                     temperature=args.temperature,
                     top_p=0.95,
                     repetition_penalty=1.08,
-                    no_repeat_ngram_size=6,
                     eos_token_id=eos_ids,
                 )
             samp_comps = s_out[:, uniq_plen:].cpu()
@@ -577,7 +575,6 @@ def main():
                     temperature=args.temperature,
                     top_p=0.95,
                     repetition_penalty=1.08,
-                    no_repeat_ngram_size=6,
                     eos_token_id=eos_ids,
                 )
             comp_ids_cpu = gen_out[:, uniq_plen:].cpu()
