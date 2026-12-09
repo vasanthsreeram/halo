@@ -1,27 +1,31 @@
-"""Verifiable-Reward RL (MCAR v3 + Anchored Greedy Dr.GRPO) for joint overlapping speaker diarisation and STT on Gemma 4 E2B.
+"""Verifiable-Reward RL (MCAR v4 + High-GPU-Utilization Dr.GRPO) for joint overlapping speaker diarisation and STT.
 
-Upgrades over v1:
-- Zero-OOM memory layout: gradient checkpointing on backward pass (disabled during rollout generate()),
-  configurable micro-batching (--micro-batch-size, default 2), and CPU-staged full_inputs -> fits in ~26 GB on 80 GB H100.
-- Anchored Greedy + Sampled Dr.GRPO: rollout 0 of every clip is deterministic greedy (aligned with winning greedy inference),
-  rollouts 1..G-1 are stochastic explorations. Eliminates baseline drift, reduces zero-variance skips, and tracks live greedy metrics.
-- True zero-break hot-resume (--resume-from auto|<dir>): saves full adapter + optimizer + cosine scheduler + dataset cursor +
-  RNG states + best-reward adapter every --save-every steps, with optional periodic HuggingFace Hub sync (--hub-sync-repo).
-- Supports initializing from EITHER a PEFT LoRA adapter OR a full merged checkpoint (e.g. unfrozen audio tower / FFT).
-- Fixed contradictory NOTSOFAR markup penalty: only penalizes SPURIOUS markup leaks absent from clip reference.
-- Hard-meeting curriculum weighting (default 75% real AMI SDM + NOTSOFAR overlapping meetings, 25% synthetic LibriSpeech).
+High-utilization upgrades in v4:
+- Eliminates all 5 GPU utilization bottlenecks on 80-96 GB H100/Blackwell:
+  1. Async CPU prefetch thread (ThreadPoolExecutor + dedicated processor) overlaps WAV decode, online intra-speaker
+     tone-shift augmentation (--tone-aug-prob), and pad_to_multiple_of=8 feature extraction with GPU execution.
+  2. Multi-core ProcessPoolExecutor (--score-workers, created pre-CUDA) parallelizes MCAR v4 reward scoring.
+  3. Vectorized PyTorch EOS/pad completion mask + zero per-step torch.cuda.empty_cache() stalls.
+  4. Active-group filtering & trailing-pad trimming drop zero-variance clips BEFORE ref/old logprobs & PPO backward.
+  5. Automatic OOM self-healing across generate(), ref/old logprobs, and PPO micro-batching (auto-enables grad_ckpt
+     and halves micro-batch / logprob chunk cleanly without crashing).
+- Auto-disables gradient checkpointing on >=70 GB GPUs unless --grad-ckpt is explicitly passed.
+- MCAR v4 reward jointly optimizes cpWER, tcpWER, speaker-agnostic WER, speaker-attribution gap, word recall, DER,
+  and anti-phantom-split speaker count accuracy, with multi-turn k=1 single-speaker anti-split curriculum (14%).
 """
 
 import argparse
 import gc
 import json
 import math
+import multiprocessing
 import random
 import re
 import shutil
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +46,7 @@ from competition.eval_diarization_stt import (
     score_clip,
     word_edit_distance,
 )
+from competition.tone_augment import TARGET_SR, augment_clip_intra_speaker_turns
 
 MARKUP_LEAK_RE = re.compile(r"\b(filllaugh|fill|laugh|unknown|inaudible)\b", re.IGNORECASE)
 PURE_BC = frozenset(
@@ -108,6 +113,7 @@ def longest_error_burst(ref_words: list[str], hyp_words: list[str]) -> int:
 
 
 def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
+    """MCAR v4 verifiable reward: cpWER + tcpWER + agnostic WER - spk attribution gap + recall + DER + count + format."""
     dur = float(meta["duration_sec"])
     ref_segs = meta["segments"]
     hyp_segs = parse_predicted_segments(pred_text, dur)
@@ -117,6 +123,13 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
     tcp_wer = sc["tcp_edits"] / max(1.0, float(sc["ref_words"]))
     der = sc["der_num"] / max(1.0, float(sc["der_den"]))
     cnt_exact = float(sc["count_exact"])
+
+    ref_all_words = " ".join(x["text"] for x in sorted(ref_segs, key=lambda u: u["start"])).split()
+    hyp_all_words = " ".join(x["text"] for x in sorted(hyp_segs, key=lambda u: u["start"])).split()
+    agnostic_wer = word_edit_distance(ref_all_words, hyp_all_words) / max(1.0, float(len(ref_all_words)))
+    spk_attr_gap = max(0.0, cp_wer - agnostic_wer)
+    word_recall = len(hyp_all_words) / max(1.0, float(len(ref_all_words)))
+    r_recall = -0.18 * max(0.0, 0.85 - word_recall)
 
     ref_by_spk: dict[str, list[dict]] = defaultdict(list)
     hyp_by_spk: dict[str, list[dict]] = defaultdict(list)
@@ -170,14 +183,13 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
         dup_ratio = 1.0
         fmt_ratio = 0.0
 
-    # Only penalize SPURIOUS markup leaks not present in this clip's ground-truth segments
-    # (prevents contradicting cpWER on NOTSOFAR clips whose GT still contains fill/unknown).
+    # Only penalize SPURIOUS markup leaks not present in this clip's ground-truth segments.
     ref_full_text = " ".join(s["text"] for s in ref_segs)
     ref_leaks = len(MARKUP_LEAK_RE.findall(ref_full_text))
     hyp_leaks = len(MARKUP_LEAK_RE.findall(pred_text or ""))
     spurious_leaks = max(0, hyp_leaks - ref_leaks)
 
-    # GT-relative pure-backchannel spam & over-segmentation penalty
+    # GT-relative pure-backchannel spam & over-segmentation penalty.
     ref_pbc = sum(1 for s in ref_segs if normalize_text(s["text"]) in PURE_BC)
     hyp_pbc = sum(1 for s in hyp_segs if normalize_text(s["text"]) in PURE_BC)
     excess_pbc = max(0, hyp_pbc - ref_pbc)
@@ -205,16 +217,24 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
     over_cnt = max(0, len(hyp_spks) - len(ref_spks))
     under_cnt = max(0, len(ref_spks) - len(hyp_spks))
 
-    r_sem = 0.85 * math.exp(-1.2 * cp_wer) + 0.25 * math.exp(-1.2 * tcp_wer)
-    r_der = 0.60 * max(0.0, 1.0 - der)
+    r_sem = (
+        0.70 * math.exp(-1.2 * cp_wer)
+        + 0.25 * math.exp(-1.2 * tcp_wer)
+        + 0.35 * math.exp(-1.5 * agnostic_wer)
+        - 0.30 * min(1.0, spk_attr_gap)
+    )
+    r_der = 0.65 * max(0.0, 1.0 - der)
     r_time = 0.25 * (float(np.mean(time_scores)) if time_scores else 0.0)
-    r_cnt = 0.32 * cnt_exact - 0.24 * min(4.0, float(over_cnt)) - 0.12 * min(4.0, float(under_cnt))
+    r_cnt = 0.36 * cnt_exact - 0.30 * min(4.0, float(over_cnt)) - 0.16 * min(4.0, float(under_cnt))
     r_burst = -0.06 * max(0, max_burst - 2)
     r_logic = -0.45 * dup_ratio - 0.15 * min(3, bad_time_order) - 0.18 * min(4, spurious_leaks) + 0.10 * fmt_ratio
-    reward = r_sem + r_der + r_time + r_cnt + r_burst + r_logic + r_bc_seg
+    reward = r_sem + r_der + r_time + r_cnt + r_burst + r_logic + r_bc_seg + r_recall
     return float(reward), {
         "cp_wer": cp_wer,
         "tcp_wer": tcp_wer,
+        "agnostic_wer": agnostic_wer,
+        "spk_attr_gap": spk_attr_gap,
+        "word_recall": word_recall,
         "der": der,
         "count_exact": cnt_exact,
         "max_burst": max_burst,
@@ -223,6 +243,79 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
         "bc_rep_hits": bc_rep_hits,
         "reward": reward,
     }
+
+
+def _score_rollout_worker(item: tuple[str, dict]) -> tuple[float, dict]:
+    """Top-level picklable worker for multi-core ProcessPoolExecutor rollout scoring."""
+    return compute_mcar_reward(item[0], item[1])
+
+
+def score_rollouts_parallel(
+    items: list[tuple[str, dict]],
+    pool: ProcessPoolExecutor | None = None,
+    max_workers: int = 1,
+) -> list[tuple[float, dict]]:
+    """Score rollout (pred_text, meta) pairs across CPU cores with optional persistent pool."""
+    if not items:
+        return []
+    if pool is not None:
+        chunk = max(1, len(items) // max(1, max_workers * 2))
+        return list(pool.map(_score_rollout_worker, items, chunksize=chunk))
+    if max_workers > 1 and len(items) >= 4:
+        methods = multiprocessing.get_all_start_methods()
+        method = "spawn" if (torch.cuda.is_initialized() or "fork" not in methods) else "fork"
+        ctx = multiprocessing.get_context(method)
+        chunk = max(1, len(items) // max(1, max_workers * 2))
+        with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as tmp_pool:
+            return list(tmp_pool.map(_score_rollout_worker, items, chunksize=chunk))
+    return [_score_rollout_worker(it) for it in items]
+
+
+def build_completion_mask(comp_ids: torch.Tensor, eos_ids: list[int], pad_id: int) -> torch.Tensor:
+    """Vectorized EOS+pad completion mask: 1.0 up to and including first EOS (unless pad_id), 0.0 after."""
+    if comp_ids.numel() == 0:
+        return torch.ones_like(comp_ids, dtype=torch.float32)
+    if eos_ids:
+        eos_t = torch.tensor(eos_ids, dtype=comp_ids.dtype, device=comp_ids.device)
+        is_eos = torch.isin(comp_ids, eos_t).to(torch.int32)
+        after_first_eos = (is_eos.cumsum(dim=1) - is_eos) > 0
+    else:
+        after_first_eos = torch.zeros_like(comp_ids, dtype=torch.bool)
+    return ((~after_first_eos) & (comp_ids != pad_id)).to(torch.float32)
+
+
+def format_step_log(
+    *,
+    step: int,
+    total_steps: int,
+    clips_seen: int,
+    rew: float,
+    cp_wer: float,
+    der: float,
+    g_wer: float | None,
+    g_der: float | None,
+    cnt: float,
+    burst: float,
+    kl: float,
+    lr: float,
+    vram_gb: float,
+    elapsed_sec: float,
+    agnostic_wer: float,
+    spk_attr_gap: float,
+    clips_per_sec: float,
+    gen_s: float,
+    ppo_s: float,
+) -> str:
+    """Format stdout log line preserving exact MODAL_RLVR_STEP_RE prefix with appended v4 telemetry."""
+    g_str = f" gWER={g_wer * 100:.1f}% gDER={g_der * 100:.1f}%" if (g_wer is not None and g_der is not None) else ""
+    return (
+        f"[step {step}/{total_steps} ({clips_seen} clips)] rew={rew:.3f} "
+        f"cpWER={cp_wer * 100:.1f}% DER={der * 100:.1f}%{g_str} "
+        f"cnt={cnt * 100:.1f}% burst={burst:.1f} "
+        f"kl={kl:.4f} lr={lr:.2e} vram={vram_gb:.1f}GB ({elapsed_sec}s) "
+        f"aWER={agnostic_wer * 100:.1f}% gap={spk_attr_gap * 100:.1f}% "
+        f"spd={clips_per_sec:.2f}c/s [g={gen_s:.1f}s p={ppo_s:.1f}s]"
+    )
 
 
 def load_base_with_sft_and_rl_lora(
@@ -298,10 +391,16 @@ def load_base_with_sft_and_rl_lora(
     return model
 
 
-def per_token_logprobs(model, full_inputs: dict, prompt_len: int, completion_ids: torch.Tensor) -> torch.Tensor:
+def per_token_logprobs(
+    model,
+    full_inputs: dict,
+    prompt_len: int,
+    completion_ids: torch.Tensor,
+    chunk_size: int = 128,
+) -> torch.Tensor:
     out = model(**full_inputs)
     logits = out.logits[:, prompt_len - 1 : -1, :]
-    chunk = 32
+    chunk = max(16, int(chunk_size))
     chunks = []
     seq_len = completion_ids.shape[1]
     for s in range(0, seq_len, chunk):
@@ -338,11 +437,12 @@ def _build_curriculum_pool(
     ds,
     seed: int,
     real_meeting_ratio: float,
-    real_single_ratio: float = 0.12,
+    real_single_ratio: float = 0.14,
 ) -> list[int]:
     real_hard: list[int] = []
     real_std: list[int] = []
-    real_single: list[int] = []
+    single_multi_turn: list[int] = []
+    single_other: list[int] = []
     synth_multi: list[int] = []
     for idx in range(len(ds)):
         meta = json.loads(ds[idx]["meta"])
@@ -350,8 +450,12 @@ def _build_curriculum_pool(
         n_spk = int(meta.get("num_speakers", 0))
         if src == "gsm8k_retention":
             continue
-        if src == "ami_sdm" and n_spk == 1:
-            real_single.append(idx)
+        if n_spk == 1:
+            n_segs = len(meta.get("segments", []))
+            if n_segs >= 2:
+                single_multi_turn.append(idx)
+            elif src in ("ami_sdm", "notsofar_sc"):
+                single_other.append(idx)
             continue
         if n_spk < 2:
             continue
@@ -366,43 +470,173 @@ def _build_curriculum_pool(
     rng = random.Random(seed)
     rng.shuffle(real_hard)
     rng.shuffle(real_std)
-    rng.shuffle(real_single)
+    rng.shuffle(single_multi_turn)
+    rng.shuffle(single_other)
     rng.shuffle(synth_multi)
 
-    real_multi = real_hard + real_std
-    if real_multi and real_single:
-        # Mix ~12% of the real pool from 1-speaker AMI SDM clean clips to prevent 1->2 phantom splits
-        real_total = max(len(real_multi), int(round(len(real_multi) / max(1e-6, 1.0 - real_single_ratio))))
-        real_pool: list[int] = []
-        mi = 0
-        s1i = 0
-        for _ in range(real_total):
-            if rng.random() < real_single_ratio:
-                real_pool.append(real_single[s1i % len(real_single)])
-                s1i += 1
-            else:
-                real_pool.append(real_multi[mi % len(real_multi)])
-                mi += 1
-    else:
-        real_pool = real_multi + real_single
-    if not real_pool:
-        return synth_multi
-    if not synth_multi:
-        return real_pool
+    # Combine multi-turn Libri/AMI k=1 clips into the anti-phantom-split single-speaker bucket.
+    single_pool = single_multi_turn + single_other
+    rng.shuffle(single_pool)
 
-    # Interleave deterministically at the configured real-meeting ratio (default 75% real AMI+NOTSOFAR, 25% Libri)
+    real_multi = real_hard + real_std
+    if real_multi and synth_multi:
+        multi_len = max(len(real_multi) + len(synth_multi), 4000)
+        multi_pool: list[int] = []
+        ri = 0
+        si = 0
+        for _ in range(multi_len):
+            if rng.random() < real_meeting_ratio:
+                multi_pool.append(real_multi[ri % len(real_multi)])
+                ri += 1
+            else:
+                multi_pool.append(synth_multi[si % len(synth_multi)])
+                si += 1
+    else:
+        multi_pool = real_multi + synth_multi
+
+    if not multi_pool:
+        return single_pool
+    if not single_pool or real_single_ratio <= 0.0:
+        return multi_pool
+
+    total_len = max(len(multi_pool) + len(single_pool), 4000)
     pool: list[int] = []
-    ri = 0
-    si = 0
-    total_len = max(len(real_pool) + len(synth_multi), 4000)
+    mi = 0
+    s1i = 0
     for _ in range(total_len):
-        if rng.random() < real_meeting_ratio:
-            pool.append(real_pool[ri % len(real_pool)])
-            ri += 1
+        if rng.random() < real_single_ratio:
+            pool.append(single_pool[s1i % len(single_pool)])
+            s1i += 1
         else:
-            pool.append(synth_multi[si % len(synth_multi)])
-            si += 1
+            pool.append(multi_pool[mi % len(multi_pool)])
+            mi += 1
     return pool
+
+
+def _repeat_batch(batch_dict: dict, repeats: int, batch_dim: int) -> dict:
+    out = {}
+    for k, v in batch_dict.items():
+        if isinstance(v, torch.Tensor) and v.ndim > 0 and v.shape[0] == batch_dim:
+            out[k] = v.repeat_interleave(repeats, dim=0)
+        else:
+            out[k] = v
+    return out
+
+
+def _slice_batch(batch_dict: dict, idx_tensor: torch.Tensor, batch_dim: int) -> dict:
+    out = {}
+    for k, v in batch_dict.items():
+        if isinstance(v, torch.Tensor) and v.ndim > 0 and v.shape[0] == batch_dim:
+            out[k] = v.index_select(0, idx_tensor)
+        else:
+            out[k] = v
+    return out
+
+
+def _slice_range(batch_dict: dict, start: int, end: int, total_b: int, *, to_cuda: bool = True) -> dict:
+    out = {}
+    for k, v in batch_dict.items():
+        if isinstance(v, torch.Tensor):
+            sub = v[start:end] if (v.ndim > 0 and v.shape[0] == total_b) else v
+            out[k] = sub.to("cuda", non_blocking=True) if to_cuda else sub
+        else:
+            out[k] = v
+    return out
+
+
+def _prepare_step_batch(
+    ds,
+    audio_indices: list[int],
+    start_cursor: int,
+    c_cnt: int,
+    processor,
+    tone_aug_prob: float,
+    step_seed: int,
+) -> tuple[dict, list[dict], int]:
+    """Decode WAVs, optionally apply intra-speaker tone shifts, and extract processor features on CPU."""
+    local_rng = random.Random(step_seed)
+    clip_prompts: list[str] = []
+    clip_audios: list[np.ndarray] = []
+    clip_metas: list[dict] = []
+    cur = start_cursor
+    n_pool = len(audio_indices)
+    for _ in range(c_cnt):
+        row = ds[audio_indices[cur % n_pool]]
+        cur += 1
+        meta = json.loads(row["meta"])
+        msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
+        user_only = [m for m in msgs if m["role"] != "assistant"]
+        prompt_text = processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True)
+        wav = decode_wav_bytes(row["audios"][0])
+        if tone_aug_prob > 0.0 and local_rng.random() < tone_aug_prob:
+            wav = augment_clip_intra_speaker_turns(
+                wav,
+                meta.get("segments", []),
+                TARGET_SR,
+                local_rng,
+                shift_turn_prob=0.45,
+            )
+        clip_prompts.append(prompt_text)
+        clip_audios.append(wav)
+        clip_metas.append(meta)
+
+    try:
+        uniq_prompt_cpu = processor(
+            text=clip_prompts,
+            audio=clip_audios,
+            return_tensors="pt",
+            padding=True,
+            pad_to_multiple_of=8,
+            add_special_tokens=False,
+        )
+    except TypeError:
+        uniq_prompt_cpu = processor(
+            text=clip_prompts,
+            audio=clip_audios,
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
+        )
+    return dict(uniq_prompt_cpu), clip_metas, cur
+
+
+def _generate_completions_oom_safe(
+    model,
+    batch_cpu: dict,
+    prompt_len: int,
+    pad_id: int,
+    gen_kwargs: dict,
+    max_chunk_bs: int,
+) -> tuple[torch.Tensor, int]:
+    """Run model.generate() with automatic chunk-halving on CUDA OOM."""
+    total_b = int(batch_cpu["input_ids"].shape[0])
+    chunk_bs = max(1, min(max_chunk_bs, total_b))
+    while True:
+        try:
+            parts: list[torch.Tensor] = []
+            for start in range(0, total_b, chunk_bs):
+                end = min(total_b, start + chunk_bs)
+                sub_inp = _slice_range(batch_cpu, start, end, total_b, to_cuda=True)
+                with torch.inference_mode():
+                    out = model.generate(**sub_inp, **gen_kwargs)
+                parts.append(out[:, prompt_len:].cpu())
+                del out, sub_inp
+            if len(parts) == 1:
+                return parts[0], chunk_bs
+            max_len = max(p.shape[1] for p in parts)
+            merged = torch.full((total_b, max_len), pad_id, dtype=torch.long)
+            pos = 0
+            for p in parts:
+                merged[pos : pos + p.shape[0], : p.shape[1]] = p
+                pos += p.shape[0]
+            return merged, chunk_bs
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if chunk_bs <= 1:
+                raise
+            chunk_bs = max(1, chunk_bs // 2)
+            sys.stdout.write(f"OOM_RECOVER_GEN new_gen_chunk_bs={chunk_bs}\n")
+            sys.stdout.flush()
 
 
 def _sync_to_hub(api: HfApi | None, hub_repo: str, subdir: str, ckpt_dir: Path, log_path: Path):
@@ -437,9 +671,13 @@ def main():
     parser.add_argument("--train-parquet-dir", type=str, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=240)
-    parser.add_argument("--clips-per-step", type=int, default=4)
-    parser.add_argument("--group-size", type=int, default=5)
-    parser.add_argument("--micro-batch-size", type=int, default=4)
+    parser.add_argument("--clips-per-step", type=int, default=8)
+    parser.add_argument("--group-size", type=int, default=6)
+    parser.add_argument("--micro-batch-size", type=int, default=8)
+    parser.add_argument("--ref-micro-batch-size", type=int, default=16)
+    parser.add_argument("--logprob-chunk", type=int, default=128)
+    parser.add_argument("--score-workers", type=int, default=8)
+    parser.add_argument("--tone-aug-prob", type=float, default=0.35)
     parser.add_argument("--ppo-epochs", type=int, default=2)
     parser.add_argument("--max-new-tokens", type=int, default=300)
     parser.add_argument("--lr", type=float, default=1.5e-5)
@@ -447,13 +685,13 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=12)
     parser.add_argument("--kl-beta", type=float, default=0.035)
     parser.add_argument("--clip-eps", type=float, default=0.2)
-    parser.add_argument("--lora-r", type=int, default=32)
-    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--lora-r", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0.65)
     parser.add_argument("--greedy-anchor", action="store_true", default=True)
     parser.add_argument("--no-greedy-anchor", dest="greedy_anchor", action="store_false")
-    parser.add_argument("--real-meeting-ratio", type=float, default=0.75)
-    parser.add_argument("--grad-ckpt", action="store_true", default=True)
+    parser.add_argument("--real-meeting-ratio", type=float, default=0.68)
+    parser.add_argument("--grad-ckpt", action="store_true", default=None)
     parser.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false")
     parser.add_argument("--save-every", type=int, default=20)
     parser.add_argument("--resume-from", type=str, default="auto")
@@ -462,436 +700,589 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    # Spawn scoring ProcessPoolExecutor BEFORE touching CUDA so fork stays 100% CUDA-safe and low-RAM.
+    score_pool: ProcessPoolExecutor | None = None
+    if args.score_workers > 1:
+        methods = multiprocessing.get_all_start_methods()
+        ctx = multiprocessing.get_context("fork" if "fork" in methods else "spawn")
+        score_pool = ProcessPoolExecutor(max_workers=args.score_workers, mp_context=ctx)
 
-    processor = AutoProcessor.from_pretrained(args.base_model)
-    processor.tokenizer.padding_side = "left"
-    eos_ids = []
-    if processor.tokenizer.eos_token_id is not None:
-        eos_ids.append(int(processor.tokenizer.eos_token_id))
-    turn_id = processor.tokenizer.convert_tokens_to_ids("<turn|>")
-    if isinstance(turn_id, int) and turn_id >= 0 and turn_id not in eos_ids:
-        eos_ids.append(turn_id)
-    pad_id = processor.tokenizer.pad_token_id or 0
+    prefetch_pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
-    if Path(args.train_parquet_dir).exists():
-        ds = load_dataset("parquet", data_files=str(Path(args.train_parquet_dir) / "*.parquet"), split="train")
-    else:
-        ds = load_dataset(args.train_parquet_dir, split="train")
+        total_vram_gb = (
+            torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0.0
+        )
+        if args.grad_ckpt is None:
+            args.grad_ckpt = total_vram_gb < 70.0
 
-    audio_indices = _build_curriculum_pool(ds, args.seed, args.real_meeting_ratio)
-    sys.stdout.write(
-        f"MCAR_DRGRPO_V3_POOL n={len(audio_indices)} / {len(ds)} "
-        f"clips_per_step={args.clips_per_step} G={args.group_size} mb={args.micro_batch_size} "
-        f"greedy_anchor={args.greedy_anchor} grad_ckpt={args.grad_ckpt} real_ratio={args.real_meeting_ratio}\n"
-    )
-    sys.stdout.flush()
+        processor = AutoProcessor.from_pretrained(args.base_model)
+        processor.tokenizer.padding_side = "left"
+        # Dedicated processor for async prefetch thread eliminates tokenizer thread contention with decode().
+        prefetch_processor = AutoProcessor.from_pretrained(args.base_model)
+        prefetch_processor.tokenizer.padding_side = "left"
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    resume_ckpt: Path | None = None
-    if args.resume_from == "auto":
-        resume_ckpt = _find_latest_checkpoint(args.out_dir)
-    elif args.resume_from and args.resume_from.lower() != "none":
-        p = Path(args.resume_from)
-        if p.is_dir():
-            resume_ckpt = p
+        eos_ids = []
+        if processor.tokenizer.eos_token_id is not None:
+            eos_ids.append(int(processor.tokenizer.eos_token_id))
+        turn_id = processor.tokenizer.convert_tokens_to_ids("<turn|>")
+        if isinstance(turn_id, int) and turn_id >= 0 and turn_id not in eos_ids:
+            eos_ids.append(turn_id)
+        pad_id = processor.tokenizer.pad_token_id or 0
 
-    model = load_base_with_sft_and_rl_lora(
-        args.base_model,
-        args.sft_adapter,
-        args.lora_r,
-        args.lora_alpha,
-        resume_adapter_dir=resume_ckpt,
-    )
-    if args.grad_ckpt and hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optim = torch.optim.AdamW(
-        trainable_params,
-        lr=args.lr,
-        weight_decay=0.01,
-        fused=torch.cuda.is_available(),
-    )
+        if Path(args.train_parquet_dir).exists():
+            ds = load_dataset("parquet", data_files=str(Path(args.train_parquet_dir) / "*.parquet"), split="train")
+        else:
+            ds = load_dataset(args.train_parquet_dir, split="train")
 
-    def lr_lambda(cur_step: int) -> float:
-        if cur_step < args.warmup_steps:
-            return float(cur_step + 1) / float(max(1, args.warmup_steps))
-        progress = float(cur_step - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
-        progress = min(1.0, max(0.0, progress))
-        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return args.min_lr_ratio + (1.0 - args.min_lr_ratio) * cosine
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optim, lr_lambda)
-
-    start_step = 1
-    cursor = 0
-    best_rolling_rew = -1e9
-    hist_rew, hist_wer, hist_der, hist_cnt, hist_burst = [], [], [], [], []
-    hist_g_wer, hist_g_der = [], []
-
-    if resume_ckpt is not None and (resume_ckpt / "resume_state.pt").is_file():
-        st = torch.load(resume_ckpt / "resume_state.pt", map_location="cpu", weights_only=False)
-        optim.load_state_dict(st["optimizer"])
-        scheduler.load_state_dict(st["scheduler"])
-        start_step = int(st["step"]) + 1
-        cursor = int(st["cursor"])
-        best_rolling_rew = float(st.get("best_rolling_rew", -1e9))
-        hist_rew = list(st.get("hist_rew", []))
-        hist_wer = list(st.get("hist_wer", []))
-        hist_der = list(st.get("hist_der", []))
-        hist_cnt = list(st.get("hist_cnt", []))
-        hist_burst = list(st.get("hist_burst", []))
-        hist_g_wer = list(st.get("hist_g_wer", []))
-        hist_g_der = list(st.get("hist_g_der", []))
-        if "py_rng" in st:
-            random.setstate(st["py_rng"])
-        if "np_rng" in st:
-            np.random.set_state(st["np_rng"])
-        if "torch_rng" in st:
-            torch.set_rng_state(st["torch_rng"])
+        audio_indices = _build_curriculum_pool(ds, args.seed, args.real_meeting_ratio, real_single_ratio=0.14)
         sys.stdout.write(
-            f"HOT_RESUME_STATE_LOADED step={start_step - 1} cursor={cursor} best_rew={best_rolling_rew:.3f}\n"
+            f"MCAR_DRGRPO_V4_POOL n={len(audio_indices)} / {len(ds)} "
+            f"clips_per_step={args.clips_per_step} G={args.group_size} mb={args.micro_batch_size} "
+            f"ref_mb={args.ref_micro_batch_size} lp_chunk={args.logprob_chunk} score_workers={args.score_workers} "
+            f"tone_aug={args.tone_aug_prob} greedy_anchor={args.greedy_anchor} grad_ckpt={args.grad_ckpt} "
+            f"gpu_vram={total_vram_gb:.1f}GB real_ratio={args.real_meeting_ratio}\n"
         )
         sys.stdout.flush()
 
-    hub_api = HfApi() if args.hub_sync_repo else None
-    log_path = args.out_dir / "rlvr_metrics.jsonl"
-    t0 = time.time()
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        resume_ckpt: Path | None = None
+        if args.resume_from == "auto":
+            resume_ckpt = _find_latest_checkpoint(args.out_dir)
+        elif args.resume_from and args.resume_from.lower() != "none":
+            p = Path(args.resume_from)
+            if p.is_dir():
+                resume_ckpt = p
 
-    for step in range(start_step, args.steps + 1):
+        model = load_base_with_sft_and_rl_lora(
+            args.base_model,
+            args.sft_adapter,
+            args.lora_r,
+            args.lora_alpha,
+            resume_adapter_dir=resume_ckpt,
+        )
+        cur_grad_ckpt = bool(args.grad_ckpt)
+        input_grads_enabled = False
+        cur_mb = max(1, int(args.micro_batch_size))
+        cur_ref_mb = max(1, int(args.ref_micro_batch_size))
+        cur_lp_chunk = max(16, int(args.logprob_chunk))
+        cur_gen_chunk_bs = max(1, args.clips_per_step * args.group_size)
+
+        if cur_grad_ckpt and hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+            input_grads_enabled = True
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        optim = torch.optim.AdamW(
+            trainable_params,
+            lr=args.lr,
+            weight_decay=0.01,
+            fused=torch.cuda.is_available(),
+        )
+
+        def lr_lambda(cur_step: int) -> float:
+            if cur_step < args.warmup_steps:
+                return float(cur_step + 1) / float(max(1, args.warmup_steps))
+            progress = float(cur_step - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
+            progress = min(1.0, max(0.0, progress))
+            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+            return args.min_lr_ratio + (1.0 - args.min_lr_ratio) * cosine
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optim, lr_lambda)
+
+        start_step = 1
+        cursor = 0
+        best_rolling_rew = -1e9
+        hist_rew, hist_wer, hist_der, hist_cnt, hist_burst = [], [], [], [], []
+        hist_g_wer, hist_g_der = [], []
+        hist_awer, hist_gap = [], []
+
+        if resume_ckpt is not None and (resume_ckpt / "resume_state.pt").is_file():
+            st = torch.load(resume_ckpt / "resume_state.pt", map_location="cpu", weights_only=False)
+            optim.load_state_dict(st["optimizer"])
+            scheduler.load_state_dict(st["scheduler"])
+            start_step = int(st["step"]) + 1
+            cursor = int(st["cursor"])
+            best_rolling_rew = float(st.get("best_rolling_rew", -1e9))
+            hist_rew = list(st.get("hist_rew", []))
+            hist_wer = list(st.get("hist_wer", []))
+            hist_der = list(st.get("hist_der", []))
+            hist_cnt = list(st.get("hist_cnt", []))
+            hist_burst = list(st.get("hist_burst", []))
+            hist_g_wer = list(st.get("hist_g_wer", []))
+            hist_g_der = list(st.get("hist_g_der", []))
+            hist_awer = list(st.get("hist_awer", []))
+            hist_gap = list(st.get("hist_gap", []))
+            if "py_rng" in st:
+                random.setstate(st["py_rng"])
+            if "np_rng" in st:
+                np.random.set_state(st["np_rng"])
+            if "torch_rng" in st:
+                torch.set_rng_state(st["torch_rng"])
+            sys.stdout.write(
+                f"HOT_RESUME_STATE_LOADED step={start_step - 1} cursor={cursor} best_rew={best_rolling_rew:.3f}\n"
+            )
+            sys.stdout.flush()
+
+        hub_api = HfApi() if args.hub_sync_repo else None
+        log_path = args.out_dir / "rlvr_metrics.jsonl"
+        t0 = time.time()
+
         c_cnt = args.clips_per_step
         g = args.group_size
-        clip_prompts, clip_audios, clip_metas = [], [], []
-        for _ in range(c_cnt):
-            row = ds[audio_indices[cursor % len(audio_indices)]]
-            cursor += 1
-            meta = json.loads(row["meta"])
-            msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
-            user_only = [m for m in msgs if m["role"] != "assistant"]
-            prompt_text = processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True)
-            wav = decode_wav_bytes(row["audios"][0])
-            clip_prompts.append(prompt_text)
-            clip_audios.append(wav)
-            clip_metas.append(meta)
+        prefetch_fut = None
+        if start_step <= args.steps:
+            prefetch_fut = prefetch_pool.submit(
+                _prepare_step_batch,
+                ds,
+                audio_indices,
+                cursor,
+                c_cnt,
+                prefetch_processor,
+                args.tone_aug_prob,
+                args.seed * 1_000_003 + start_step,
+            )
 
-        # Ensure gradient checkpointing is OFF during rollout generation so KV cache works at full speed
-        if args.grad_ckpt:
-            model.gradient_checkpointing_disable()
-        model.eval()
-        model.config.use_cache = True
-
-        # Encode unique clips ONCE on CPU (eliminates 9x redundant mel-spectrogram extraction!)
-        uniq_prompt_cpu = processor(
-            text=clip_prompts,
-            audio=clip_audios,
-            return_tensors="pt",
-            padding=True,
-            add_special_tokens=False,
-        )
-        uniq_plen = uniq_prompt_cpu["input_ids"].shape[1]
-
-        def _repeat_batch(batch_dict: dict, repeats: int, batch_dim: int = c_cnt) -> dict:
-            out = {}
-            for k, v in batch_dict.items():
-                if isinstance(v, torch.Tensor) and v.shape[0] == batch_dim:
-                    out[k] = v.repeat_interleave(repeats, dim=0)
-                else:
-                    out[k] = v
-            return out
-
-        all_metas_flat: list[dict] = []
-        for ci in range(c_cnt):
-            for _ in range(g):
-                all_metas_flat.append(clip_metas[ci])
-
-        if args.greedy_anchor and g >= 2:
-            greedy_inp = {k: v.to("cuda") if isinstance(v, torch.Tensor) else v for k, v in uniq_prompt_cpu.items()}
-            with torch.inference_mode():
-                g_out = model.generate(
-                    **greedy_inp,
-                    max_new_tokens=args.max_new_tokens,
-                    do_sample=False,
-                    repetition_penalty=1.10,
-                    eos_token_id=eos_ids,
+        for step in range(start_step, args.steps + 1):
+            t_step_start = time.time()
+            assert prefetch_fut is not None
+            uniq_prompt_cpu, clip_metas, cursor = prefetch_fut.result()
+            if step < args.steps:
+                prefetch_fut = prefetch_pool.submit(
+                    _prepare_step_batch,
+                    ds,
+                    audio_indices,
+                    cursor,
+                    c_cnt,
+                    prefetch_processor,
+                    args.tone_aug_prob,
+                    args.seed * 1_000_003 + step + 1,
                 )
-            greedy_comps = g_out[:, uniq_plen:].cpu()
-            del g_out, greedy_inp
+            else:
+                prefetch_fut = None
 
-            samp_cpu = _repeat_batch(uniq_prompt_cpu, g - 1)
-            samp_inp = {k: v.to("cuda") if isinstance(v, torch.Tensor) else v for k, v in samp_cpu.items()}
-            with torch.inference_mode():
-                s_out = model.generate(
-                    **samp_inp,
-                    max_new_tokens=args.max_new_tokens,
-                    do_sample=True,
-                    temperature=args.temperature,
-                    top_p=0.95,
-                    repetition_penalty=1.08,
-                    eos_token_id=eos_ids,
-                )
-            samp_comps = s_out[:, uniq_plen:].cpu()
-            del s_out, samp_inp, samp_cpu
+            uniq_plen = int(uniq_prompt_cpu["input_ids"].shape[1])
 
-            max_clen = max(greedy_comps.shape[1], samp_comps.shape[1], 1)
-            comp_ids_cpu = torch.full((c_cnt * g, max_clen), pad_id, dtype=torch.long)
+            # Disable gradient checkpointing during rollout generation so KV cache runs at full speed.
+            if cur_grad_ckpt:
+                model.gradient_checkpointing_disable()
+            model.eval()
+            model.config.use_cache = True
+
+            all_metas_flat: list[dict] = []
             for ci in range(c_cnt):
-                base_idx = ci * g
-                comp_ids_cpu[base_idx, : greedy_comps.shape[1]] = greedy_comps[ci]
-                for gi in range(g - 1):
-                    s_idx = ci * (g - 1) + gi
-                    comp_ids_cpu[base_idx + 1 + gi, : samp_comps.shape[1]] = samp_comps[s_idx]
-            del greedy_comps, samp_comps
-        else:
-            rep_cpu = _repeat_batch(uniq_prompt_cpu, g)
-            gen_inp = {k: v.to("cuda") if isinstance(v, torch.Tensor) else v for k, v in rep_cpu.items()}
-            with torch.inference_mode():
-                gen_out = model.generate(
-                    **gen_inp,
-                    max_new_tokens=args.max_new_tokens,
-                    do_sample=True,
-                    temperature=args.temperature,
-                    top_p=0.95,
-                    repetition_penalty=1.08,
-                    eos_token_id=eos_ids,
+                for _ in range(g):
+                    all_metas_flat.append(clip_metas[ci])
+
+            t_gen0 = time.time()
+            if args.greedy_anchor and g >= 2:
+                greedy_comps, _ = _generate_completions_oom_safe(
+                    model,
+                    uniq_prompt_cpu,
+                    uniq_plen,
+                    pad_id,
+                    {
+                        "max_new_tokens": args.max_new_tokens,
+                        "do_sample": False,
+                        "repetition_penalty": 1.10,
+                        "eos_token_id": eos_ids,
+                    },
+                    max_chunk_bs=c_cnt,
                 )
-            comp_ids_cpu = gen_out[:, uniq_plen:].cpu()
-            del gen_out, gen_inp, rep_cpu
+                samp_cpu = _repeat_batch(uniq_prompt_cpu, g - 1, batch_dim=c_cnt)
+                samp_comps, cur_gen_chunk_bs = _generate_completions_oom_safe(
+                    model,
+                    samp_cpu,
+                    uniq_plen,
+                    pad_id,
+                    {
+                        "max_new_tokens": args.max_new_tokens,
+                        "do_sample": True,
+                        "temperature": args.temperature,
+                        "top_p": 0.95,
+                        "repetition_penalty": 1.08,
+                        "eos_token_id": eos_ids,
+                    },
+                    max_chunk_bs=cur_gen_chunk_bs,
+                )
+                del samp_cpu
 
-        torch.cuda.empty_cache()
+                max_clen = max(greedy_comps.shape[1], samp_comps.shape[1], 1)
+                comp_ids_cpu = torch.full((c_cnt * g, max_clen), pad_id, dtype=torch.long)
+                for ci in range(c_cnt):
+                    base_idx = ci * g
+                    comp_ids_cpu[base_idx, : greedy_comps.shape[1]] = greedy_comps[ci]
+                    for gi in range(g - 1):
+                        s_idx = ci * (g - 1) + gi
+                        comp_ids_cpu[base_idx + 1 + gi, : samp_comps.shape[1]] = samp_comps[s_idx]
+                del greedy_comps, samp_comps
+            else:
+                rep_cpu = _repeat_batch(uniq_prompt_cpu, g, batch_dim=c_cnt)
+                comp_ids_cpu, cur_gen_chunk_bs = _generate_completions_oom_safe(
+                    model,
+                    rep_cpu,
+                    uniq_plen,
+                    pad_id,
+                    {
+                        "max_new_tokens": args.max_new_tokens,
+                        "do_sample": True,
+                        "temperature": args.temperature,
+                        "top_p": 0.95,
+                        "repetition_penalty": 1.08,
+                        "eos_token_id": eos_ids,
+                    },
+                    max_chunk_bs=cur_gen_chunk_bs,
+                )
+                del rep_cpu
+            gen_s = time.time() - t_gen0
 
-        total_b = c_cnt * g
-        rewards = []
-        stats_list = []
-        greedy_stats = []
-        for i in range(total_b):
-            txt = processor.decode(comp_ids_cpu[i], skip_special_tokens=True)
-            rew, st = compute_mcar_reward(txt, all_metas_flat[i])
-            rewards.append(rew)
-            stats_list.append(st)
-            if args.greedy_anchor and (i % g == 0):
-                greedy_stats.append(st)
+            t_score0 = time.time()
+            total_b = c_cnt * g
+            decoded_texts = processor.batch_decode(comp_ids_cpu, skip_special_tokens=True)
+            score_items = list(zip(decoded_texts, all_metas_flat, strict=True))
+            scored = score_rollouts_parallel(score_items, pool=score_pool, max_workers=args.score_workers)
+            rewards = [r for r, _st in scored]
+            stats_list = [st for _r, st in scored]
+            greedy_stats = [stats_list[i] for i in range(0, total_b, g)] if args.greedy_anchor else []
+            score_s = time.time() - t_score0
 
-        rew_mat = np.array(rewards, dtype=np.float32).reshape(c_cnt, g)
-        hist_rew.append(float(rew_mat.mean()))
-        hist_wer.append(float(np.mean([s["cp_wer"] for s in stats_list])))
-        hist_der.append(float(np.mean([s["der"] for s in stats_list])))
-        hist_cnt.append(float(np.mean([s["count_exact"] for s in stats_list])))
-        hist_burst.append(float(np.mean([s["max_burst"] for s in stats_list])))
-        if greedy_stats:
-            hist_g_wer.append(float(np.mean([s["cp_wer"] for s in greedy_stats])))
-            hist_g_der.append(float(np.mean([s["der"] for s in greedy_stats])))
+            rew_mat = np.array(rewards, dtype=np.float32).reshape(c_cnt, g)
+            hist_rew.append(float(rew_mat.mean()))
+            hist_wer.append(float(np.mean([s["cp_wer"] for s in stats_list])))
+            hist_der.append(float(np.mean([s["der"] for s in stats_list])))
+            hist_cnt.append(float(np.mean([s["count_exact"] for s in stats_list])))
+            hist_burst.append(float(np.mean([s["max_burst"] for s in stats_list])))
+            hist_awer.append(float(np.mean([s["agnostic_wer"] for s in stats_list])))
+            hist_gap.append(float(np.mean([s["spk_attr_gap"] for s in stats_list])))
+            if greedy_stats:
+                hist_g_wer.append(float(np.mean([s["cp_wer"] for s in greedy_stats])))
+                hist_g_der.append(float(np.mean([s["der"] for s in greedy_stats])))
 
-        adv_mat = np.zeros_like(rew_mat)
-        active_groups = 0
-        for ci in range(c_cnt):
-            std = float(rew_mat[ci].std())
-            if std >= 1e-3:
-                # Dr.GRPO: unnormalized mean-centered group advantage (no length/difficulty std bias)
-                adv_mat[ci] = rew_mat[ci] - rew_mat[ci].mean()
-                active_groups += 1
+            adv_mat = np.zeros_like(rew_mat)
+            active_clip_indices: list[int] = []
+            for ci in range(c_cnt):
+                std = float(rew_mat[ci].std())
+                if std >= 1e-3:
+                    # Dr.GRPO: unnormalized mean-centered group advantage (no std difficulty bias).
+                    adv_mat[ci] = rew_mat[ci] - rew_mat[ci].mean()
+                    active_clip_indices.append(ci)
 
-        if active_groups == 0 or comp_ids_cpu.shape[1] == 0:
+            if not active_clip_indices or comp_ids_cpu.shape[1] == 0:
+                scheduler.step()
+                if step % 5 == 0:
+                    sys.stdout.write(
+                        f"[step {step}/{args.steps}] skipped(zero-var) rew={np.mean(hist_rew[-5:]):.3f} "
+                        f"cpWER={np.mean(hist_wer[-5:]) * 100:.1f}% DER={np.mean(hist_der[-5:]) * 100:.1f}%\n"
+                    )
+                    sys.stdout.flush()
+                del uniq_prompt_cpu, comp_ids_cpu
+                continue
+
+            # Filter to active clips ONLY before computing ref/old logprobs & PPO backward!
+            n_active_clips = len(active_clip_indices)
+            active_b = n_active_clips * g
+            active_clip_t = torch.tensor(active_clip_indices, dtype=torch.long)
+            active_row_t = torch.tensor([ci * g + gi for ci in active_clip_indices for gi in range(g)], dtype=torch.long)
+
+            comp_ids_active = comp_ids_cpu.index_select(0, active_row_t)
+            comp_mask_active = build_completion_mask(comp_ids_active, eos_ids, pad_id)
+            nz_cols = torch.nonzero(comp_mask_active.any(dim=0), as_tuple=False)
+            trim_len = int(nz_cols[-1].item()) + 1 if nz_cols.numel() > 0 else 1
+            comp_ids_active = comp_ids_active[:, :trim_len].contiguous()
+            comp_mask_active = comp_mask_active[:, :trim_len].contiguous()
+
+            gen_tokens_total = int(build_completion_mask(comp_ids_cpu, eos_ids, pad_id).sum().item())
+
+            uniq_active_cpu = _slice_batch(uniq_prompt_cpu, active_clip_t, batch_dim=c_cnt)
+            prompt_cpu = _repeat_batch(uniq_active_cpu, g, batch_dim=n_active_clips)
+            prompt_len = uniq_plen
+            full_ids_cpu = torch.cat([prompt_cpu["input_ids"], comp_ids_active], dim=1)
+            full_attn_cpu = torch.cat([prompt_cpu["attention_mask"], comp_mask_active.long()], dim=1)
+            full_cpu = dict(prompt_cpu)
+            full_cpu["input_ids"] = full_ids_cpu
+            full_cpu["attention_mask"] = full_attn_cpu
+            adv_flat_cpu = torch.tensor(adv_mat[active_clip_indices].reshape(-1), dtype=torch.float32)
+
+            model.config.use_cache = False
+            norm_len = float(max(64, args.max_new_tokens))
+
+            t_ppo0 = time.time()
+            # Precompute reference & old-policy logprobs in inference_mode with OOM self-healing.
+            model.eval()
+            while True:
+                ref_mb = max(1, min(cur_ref_mb, active_b))
+                ref_lps_cpu: list[torch.Tensor] = []
+                old_lps_cpu: list[torch.Tensor] = []
+                try:
+                    for start in range(0, active_b, ref_mb):
+                        end = min(active_b, start + ref_mb)
+                        sub_inputs = _slice_range(full_cpu, start, end, active_b, to_cuda=True)
+                        sub_comp = comp_ids_active[start:end].to("cuda", non_blocking=True)
+                        with torch.inference_mode():
+                            with model.disable_adapter():
+                                ref_lps_cpu.append(
+                                    per_token_logprobs(
+                                        model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
+                                    ).cpu()
+                                )
+                            old_lps_cpu.append(
+                                per_token_logprobs(
+                                    model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
+                                ).cpu()
+                            )
+                        del sub_inputs, sub_comp
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    ref_lps_cpu.clear()
+                    old_lps_cpu.clear()
+                    torch.cuda.empty_cache()
+                    if cur_ref_mb <= 1 and cur_lp_chunk <= 32:
+                        raise
+                    cur_ref_mb = max(1, cur_ref_mb // 2)
+                    cur_lp_chunk = max(32, cur_lp_chunk // 2)
+                    sys.stdout.write(f"OOM_RECOVER_REF new_ref_mb={cur_ref_mb} new_lp_chunk={cur_lp_chunk}\n")
+                    sys.stdout.flush()
+
+            ref_lp_all_cpu = torch.cat(ref_lps_cpu, dim=0)
+            old_lp_all_cpu = torch.cat(old_lps_cpu, dim=0)
+            del ref_lps_cpu, old_lps_cpu
+
+            if cur_grad_ckpt:
+                if not input_grads_enabled and hasattr(model, "enable_input_require_grads"):
+                    model.enable_input_require_grads()
+                    input_grads_enabled = True
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+            total_loss_val = 0.0
+            total_kl_val = 0.0
+            grad_norm = 0.0
+            n_ppo_ep = max(1, args.ppo_epochs)
+            for _ppo_ep in range(n_ppo_ep):
+                while True:
+                    mb = max(1, min(cur_mb, active_b))
+                    optim.zero_grad(set_to_none=True)
+                    ep_loss = 0.0
+                    ep_kl = 0.0
+                    try:
+                        for start in range(0, active_b, mb):
+                            end = min(active_b, start + mb)
+                            sub_inputs = _slice_range(full_cpu, start, end, active_b, to_cuda=True)
+                            sub_comp = comp_ids_active[start:end].to("cuda", non_blocking=True)
+                            sub_mask = comp_mask_active[start:end].to("cuda", non_blocking=True)
+                            sub_adv = adv_flat_cpu[start:end].to("cuda", non_blocking=True).unsqueeze(1)
+                            ref_lp = ref_lp_all_cpu[start:end].to("cuda", non_blocking=True)
+                            old_lp = old_lp_all_cpu[start:end].to("cuda", non_blocking=True)
+
+                            model.train()
+                            pol_lp = per_token_logprobs(
+                                model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
+                            )
+
+                            ratio = torch.exp((pol_lp - old_lp).clamp(-10.0, 10.0))
+                            clipped_ratio = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                            pg_obj = torch.minimum(ratio * sub_adv, clipped_ratio * sub_adv)
+
+                            log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
+                            kl = torch.exp(log_ratio) - log_ratio - 1.0
+                            token_loss = -pg_obj + args.kl_beta * kl
+                            weight_scale = float(end - start) / float(active_b)
+                            mb_loss = ((token_loss * sub_mask).sum(dim=1) / norm_len).mean() * weight_scale
+                            mb_loss.backward()
+
+                            ep_loss += float(mb_loss.item())
+                            ep_kl += (
+                                float((kl * sub_mask).sum().item() / sub_mask.sum().clamp(min=1.0).item())
+                                * weight_scale
+                            )
+                            del (
+                                sub_inputs,
+                                sub_comp,
+                                sub_mask,
+                                sub_adv,
+                                ref_lp,
+                                pol_lp,
+                                old_lp,
+                                ratio,
+                                clipped_ratio,
+                                pg_obj,
+                                log_ratio,
+                                kl,
+                                token_loss,
+                                mb_loss,
+                            )
+
+                        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
+                        optim.step()
+                        total_loss_val = ep_loss
+                        total_kl_val = ep_kl
+                        break
+                    except torch.cuda.OutOfMemoryError:
+                        optim.zero_grad(set_to_none=True)
+                        torch.cuda.empty_cache()
+                        if cur_grad_ckpt and cur_mb <= 1 and cur_lp_chunk <= 32:
+                            raise
+                        if not cur_grad_ckpt:
+                            cur_grad_ckpt = True
+                            if not input_grads_enabled and hasattr(model, "enable_input_require_grads"):
+                                model.enable_input_require_grads()
+                                input_grads_enabled = True
+                            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                        cur_mb = max(1, cur_mb // 2)
+                        cur_ref_mb = max(1, min(cur_ref_mb, cur_mb * 2))
+                        cur_lp_chunk = max(32, cur_lp_chunk // 2)
+                        sys.stdout.write(
+                            f"OOM_RECOVER_PPO grad_ckpt={cur_grad_ckpt} new_mb={cur_mb} "
+                            f"new_ref_mb={cur_ref_mb} new_lp_chunk={cur_lp_chunk}\n"
+                        )
+                        sys.stdout.flush()
+
+            ppo_s = time.time() - t_ppo0
             scheduler.step()
-            if step % 5 == 0:
-                sys.stdout.write(
-                    f"[step {step}/{args.steps}] skipped(zero-var) rew={np.mean(hist_rew[-5:]):.3f} "
-                    f"cpWER={np.mean(hist_wer[-5:])*100:.1f}% DER={np.mean(hist_der[-5:])*100:.1f}%\n"
-                )
-                sys.stdout.flush()
-            continue
+            cur_lr = float(scheduler.get_last_lr()[0])
 
-        comp_mask_cpu = torch.ones_like(comp_ids_cpu, dtype=torch.float32)
-        for i in range(total_b):
-            seen_eos = False
-            for t in range(comp_ids_cpu.shape[1]):
-                tok = int(comp_ids_cpu[i, t].item())
-                if seen_eos or tok == pad_id:
-                    comp_mask_cpu[i, t] = 0.0
-                if tok in eos_ids:
-                    seen_eos = True
+            del (
+                full_cpu,
+                prompt_cpu,
+                uniq_active_cpu,
+                uniq_prompt_cpu,
+                full_ids_cpu,
+                full_attn_cpu,
+                comp_ids_cpu,
+                comp_ids_active,
+                comp_mask_active,
+                ref_lp_all_cpu,
+                old_lp_all_cpu,
+            )
 
-        # Reuse already-extracted audio features via repeat_interleave (zero extra CPU preprocessing!)
-        prompt_cpu = _repeat_batch(uniq_prompt_cpu, g)
-        prompt_len = uniq_plen
-        full_ids_cpu = torch.cat([prompt_cpu["input_ids"], comp_ids_cpu], dim=1)
-        full_attn_cpu = torch.cat([prompt_cpu["attention_mask"], comp_mask_cpu.long()], dim=1)
-        full_cpu = dict(prompt_cpu)
-        full_cpu["input_ids"] = full_ids_cpu
-        full_cpu["attention_mask"] = full_attn_cpu
-        adv_flat_cpu = torch.tensor(adv_mat.reshape(-1), dtype=torch.float32)
-
-        model.config.use_cache = False
-        mb = max(1, min(args.micro_batch_size, total_b))
-        norm_len = float(max(64, args.max_new_tokens))
-
-        # Precompute reference & old-policy logprobs ONCE in fast inference_mode (enables multi-epoch clipped PPO!)
-        ref_lps_cpu = []
-        old_lps_cpu = []
-        ref_mb = min(total_b, 4)
-        model.eval()
-        for start in range(0, total_b, ref_mb):
-            end = min(total_b, start + ref_mb)
-            sub_inputs = {
-                k: (v[start:end].to("cuda", non_blocking=True) if isinstance(v, torch.Tensor) and v.shape[0] == total_b else (v.to("cuda") if isinstance(v, torch.Tensor) else v))
-                for k, v in full_cpu.items()
+            step_s = max(1e-3, time.time() - t_step_start)
+            clips_per_sec = float(c_cnt) / step_s
+            tok_per_sec = float(gen_tokens_total) / step_s
+            peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
+            step_awer = float(np.mean([s["agnostic_wer"] for s in stats_list]))
+            step_gap = float(np.mean([s["spk_attr_gap"] for s in stats_list]))
+            rec = {
+                "step": step,
+                "clips_seen": step * c_cnt,
+                "active_groups": n_active_clips,
+                "lr": round(cur_lr, 8),
+                "grad_norm": round(grad_norm, 4),
+                "reward_mean": round(float(rew_mat.mean()), 4),
+                "reward_max": round(float(rew_mat.max()), 4),
+                "cp_wer": round(float(np.mean([s["cp_wer"] for s in stats_list])), 4),
+                "tcp_wer": round(float(np.mean([s["tcp_wer"] for s in stats_list])), 4),
+                "agnostic_wer": round(step_awer, 4),
+                "spk_attr_gap": round(step_gap, 4),
+                "der": round(float(np.mean([s["der"] for s in stats_list])), 4),
+                "greedy_cp_wer": round(float(np.mean([s["cp_wer"] for s in greedy_stats])), 4) if greedy_stats else None,
+                "greedy_der": round(float(np.mean([s["der"] for s in greedy_stats])), 4) if greedy_stats else None,
+                "count_exact": round(float(np.mean([s["count_exact"] for s in stats_list])), 4),
+                "max_burst": round(float(np.mean([s["max_burst"] for s in stats_list])), 2),
+                "kl": round(total_kl_val, 5),
+                "loss": round(total_loss_val, 4),
+                "vram_gb": round(peak_gb, 2),
+                "peak_vram_gb": round(peak_gb, 2),
+                "clips_per_sec": round(clips_per_sec, 3),
+                "tok_per_sec": round(tok_per_sec, 1),
+                "gen_s": round(gen_s, 2),
+                "score_s": round(score_s, 2),
+                "ppo_s": round(ppo_s, 2),
+                "cur_mb": cur_mb,
+                "cur_ref_mb": cur_ref_mb,
+                "grad_ckpt": cur_grad_ckpt,
+                "elapsed_sec": round(time.time() - t0, 1),
             }
-            sub_comp = comp_ids_cpu[start:end].to("cuda", non_blocking=True)
-            with torch.inference_mode():
-                with model.disable_adapter():
-                    ref_lps_cpu.append(per_token_logprobs(model, sub_inputs, prompt_len, sub_comp).cpu())
-                old_lps_cpu.append(per_token_logprobs(model, sub_inputs, prompt_len, sub_comp).cpu())
-            del sub_inputs, sub_comp
-        ref_lp_all_cpu = torch.cat(ref_lps_cpu, dim=0)
-        old_lp_all_cpu = torch.cat(old_lps_cpu, dim=0)
-        del ref_lps_cpu, old_lps_cpu
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
 
-        if args.grad_ckpt:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-
-        total_loss_val = 0.0
-        total_kl_val = 0.0
-        grad_norm = 0.0
-        n_ppo_ep = max(1, args.ppo_epochs)
-        for _ppo_ep in range(n_ppo_ep):
-            optim.zero_grad(set_to_none=True)
-            ep_loss = 0.0
-            ep_kl = 0.0
-            for start in range(0, total_b, mb):
-                end = min(total_b, start + mb)
-                sub_inputs = {
-                    k: (v[start:end].to("cuda", non_blocking=True) if isinstance(v, torch.Tensor) and v.shape[0] == total_b else (v.to("cuda") if isinstance(v, torch.Tensor) else v))
-                    for k, v in full_cpu.items()
-                }
-                sub_comp = comp_ids_cpu[start:end].to("cuda", non_blocking=True)
-                sub_mask = comp_mask_cpu[start:end].to("cuda", non_blocking=True)
-                sub_adv = adv_flat_cpu[start:end].to("cuda", non_blocking=True).unsqueeze(1)
-                ref_lp = ref_lp_all_cpu[start:end].to("cuda", non_blocking=True)
-                old_lp = old_lp_all_cpu[start:end].to("cuda", non_blocking=True)
-
-                model.train()
-                pol_lp = per_token_logprobs(model, sub_inputs, prompt_len, sub_comp)
-
-                ratio = torch.exp((pol_lp - old_lp).clamp(-10.0, 10.0))
-                clipped_ratio = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
-                pg_obj = torch.minimum(ratio * sub_adv, clipped_ratio * sub_adv)
-
-                log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
-                kl = torch.exp(log_ratio) - log_ratio - 1.0
-                token_loss = -pg_obj + args.kl_beta * kl
-                weight_scale = float(end - start) / float(total_b)
-                mb_loss = ((token_loss * sub_mask).sum(dim=1) / norm_len).mean() * weight_scale
-                mb_loss.backward()
-
-                ep_loss += float(mb_loss.item())
-                ep_kl += float((kl * sub_mask).sum().item() / sub_mask.sum().clamp(min=1.0).item()) * weight_scale
-                del sub_inputs, sub_comp, sub_mask, sub_adv, ref_lp, pol_lp, old_lp, ratio, clipped_ratio, pg_obj, log_ratio, kl, token_loss, mb_loss
-
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
-            optim.step()
-            total_loss_val = ep_loss
-            total_kl_val = ep_kl
-
-        scheduler.step()
-        cur_lr = float(scheduler.get_last_lr()[0])
-
-        del full_cpu, prompt_cpu, uniq_prompt_cpu, full_ids_cpu, full_attn_cpu, comp_ids_cpu, comp_mask_cpu, ref_lp_all_cpu, old_lp_all_cpu
-        torch.cuda.empty_cache()
-
-        peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
-        rec = {
-            "step": step,
-            "clips_seen": step * c_cnt,
-            "lr": round(cur_lr, 8),
-            "grad_norm": round(grad_norm, 4),
-            "reward_mean": round(float(rew_mat.mean()), 4),
-            "reward_max": round(float(rew_mat.max()), 4),
-            "cp_wer": round(float(np.mean([s["cp_wer"] for s in stats_list])), 4),
-            "tcp_wer": round(float(np.mean([s["tcp_wer"] for s in stats_list])), 4),
-            "der": round(float(np.mean([s["der"] for s in stats_list])), 4),
-            "greedy_cp_wer": round(float(np.mean([s["cp_wer"] for s in greedy_stats])), 4) if greedy_stats else None,
-            "greedy_der": round(float(np.mean([s["der"] for s in greedy_stats])), 4) if greedy_stats else None,
-            "count_exact": round(float(np.mean([s["count_exact"] for s in stats_list])), 4),
-            "max_burst": round(float(np.mean([s["max_burst"] for s in stats_list])), 2),
-            "kl": round(total_kl_val, 5),
-            "loss": round(total_loss_val, 4),
-            "peak_vram_gb": round(peak_gb, 2),
-            "elapsed_sec": round(time.time() - t0, 1),
-        }
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
-
-        if step % 5 == 0 or step <= 3 or step == start_step:
-            g_str = (
-                f" gWER={np.mean(hist_g_wer[-5:])*100:.1f}% gDER={np.mean(hist_g_der[-5:])*100:.1f}%"
-                if hist_g_wer
-                else ""
-            )
-            sys.stdout.write(
-                f"[step {step}/{args.steps} ({step*c_cnt} clips)] rew={np.mean(hist_rew[-5:]):.3f} "
-                f"cpWER={np.mean(hist_wer[-5:])*100:.1f}% DER={np.mean(hist_der[-5:])*100:.1f}%{g_str} "
-                f"cnt={np.mean(hist_cnt[-5:])*100:.1f}% burst={np.mean(hist_burst[-5:]):.1f} "
-                f"kl={rec['kl']:.4f} lr={cur_lr:.2e} vram={peak_gb:.1f}GB ({rec['elapsed_sec']}s)\n"
-            )
-            sys.stdout.flush()
-
-        # Rolling best-checkpoint tracker (after warmup)
-        if step >= max(15, args.warmup_steps) and len(hist_rew) >= 10:
-            rolling_rew = float(np.mean(hist_rew[-10:]))
-            if rolling_rew > best_rolling_rew:
-                best_rolling_rew = rolling_rew
-                best_dir = args.out_dir / "best_adapter"
-                model.save_pretrained(best_dir)
-                (best_dir / "best_meta.json").write_text(
-                    json.dumps({"step": step, "rolling_rew_10": round(best_rolling_rew, 4)}, indent=2),
-                    encoding="utf-8",
+            if step % 5 == 0 or step <= 3 or step == start_step:
+                line = format_step_log(
+                    step=step,
+                    total_steps=args.steps,
+                    clips_seen=step * c_cnt,
+                    rew=float(np.mean(hist_rew[-5:])),
+                    cp_wer=float(np.mean(hist_wer[-5:])),
+                    der=float(np.mean(hist_der[-5:])),
+                    g_wer=float(np.mean(hist_g_wer[-5:])) if hist_g_wer else None,
+                    g_der=float(np.mean(hist_g_der[-5:])) if hist_g_der else None,
+                    cnt=float(np.mean(hist_cnt[-5:])),
+                    burst=float(np.mean(hist_burst[-5:])),
+                    kl=rec["kl"],
+                    lr=cur_lr,
+                    vram_gb=peak_gb,
+                    elapsed_sec=rec["elapsed_sec"],
+                    agnostic_wer=float(np.mean(hist_awer[-5:])),
+                    spk_attr_gap=float(np.mean(hist_gap[-5:])),
+                    clips_per_sec=clips_per_sec,
+                    gen_s=gen_s,
+                    ppo_s=ppo_s,
                 )
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
 
-        if step % args.save_every == 0 or step == args.steps:
-            ckpt = args.out_dir / f"step-{step}"
-            model.save_pretrained(ckpt)
-            torch.save(
-                {
-                    "step": step,
-                    "cursor": cursor,
-                    "best_rolling_rew": best_rolling_rew,
-                    "optimizer": optim.state_dict(),
-                    "scheduler": scheduler.state_dict(),
-                    "hist_rew": hist_rew[-50:],
-                    "hist_wer": hist_wer[-50:],
-                    "hist_der": hist_der[-50:],
-                    "hist_cnt": hist_cnt[-50:],
-                    "hist_burst": hist_burst[-50:],
-                    "hist_g_wer": hist_g_wer[-50:],
-                    "hist_g_der": hist_g_der[-50:],
-                    "py_rng": random.getstate(),
-                    "np_rng": np.random.get_state(),
-                    "torch_rng": torch.get_rng_state(),
-                },
-                ckpt / "resume_state.pt",
-            )
-            # Prune old step-* dirs (keep latest 2 to bound volume disk usage)
-            all_steps = sorted(
-                [p for p in args.out_dir.glob("step-*") if p.is_dir()],
-                key=lambda p: int(p.name.split("-")[-1]),
-            )
-            for old_ckpt in all_steps[:-2]:
-                shutil.rmtree(old_ckpt, ignore_errors=True)
-            sys.stdout.write(f"CHECKPOINT_SAVED step={step} dir={ckpt}\n")
-            sys.stdout.flush()
-            _sync_to_hub(hub_api, args.hub_sync_repo, args.hub_sync_subdir, ckpt, log_path)
-            gc.collect()
-            torch.cuda.empty_cache()
+            # Rolling best-checkpoint tracker (after warmup).
+            if step >= max(15, args.warmup_steps) and len(hist_rew) >= 10:
+                rolling_rew = float(np.mean(hist_rew[-10:]))
+                if rolling_rew > best_rolling_rew:
+                    best_rolling_rew = rolling_rew
+                    best_dir = args.out_dir / "best_adapter"
+                    model.save_pretrained(best_dir)
+                    (best_dir / "best_meta.json").write_text(
+                        json.dumps({"step": step, "rolling_rew_10": round(best_rolling_rew, 4)}, indent=2),
+                        encoding="utf-8",
+                    )
 
-    merged_dir = args.out_dir / "merged_final"
-    merged = model.merge_and_unload()
-    merged.save_pretrained(merged_dir)
-    processor.save_pretrained(merged_dir)
-    sys.stdout.write(f"RLVR_COMPLETE_OK saved={merged_dir}\n")
-    sys.stdout.flush()
+            if step % args.save_every == 0 or step == args.steps:
+                ckpt = args.out_dir / f"step-{step}"
+                model.save_pretrained(ckpt)
+                torch.save(
+                    {
+                        "step": step,
+                        "cursor": cursor,
+                        "best_rolling_rew": best_rolling_rew,
+                        "optimizer": optim.state_dict(),
+                        "scheduler": scheduler.state_dict(),
+                        "hist_rew": hist_rew[-50:],
+                        "hist_wer": hist_wer[-50:],
+                        "hist_der": hist_der[-50:],
+                        "hist_cnt": hist_cnt[-50:],
+                        "hist_burst": hist_burst[-50:],
+                        "hist_g_wer": hist_g_wer[-50:],
+                        "hist_g_der": hist_g_der[-50:],
+                        "hist_awer": hist_awer[-50:],
+                        "hist_gap": hist_gap[-50:],
+                        "py_rng": random.getstate(),
+                        "np_rng": np.random.get_state(),
+                        "torch_rng": torch.get_rng_state(),
+                    },
+                    ckpt / "resume_state.pt",
+                )
+                all_steps = sorted(
+                    [p for p in args.out_dir.glob("step-*") if p.is_dir()],
+                    key=lambda p: int(p.name.split("-")[-1]),
+                )
+                for old_ckpt in all_steps[:-2]:
+                    shutil.rmtree(old_ckpt, ignore_errors=True)
+                sys.stdout.write(f"CHECKPOINT_SAVED step={step} dir={ckpt}\n")
+                sys.stdout.flush()
+                _sync_to_hub(hub_api, args.hub_sync_repo, args.hub_sync_subdir, ckpt, log_path)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        merged_dir = args.out_dir / "merged_final"
+        merged = model.merge_and_unload()
+        merged.save_pretrained(merged_dir)
+        processor.save_pretrained(merged_dir)
+        sys.stdout.write(f"RLVR_COMPLETE_OK saved={merged_dir}\n")
+        sys.stdout.flush()
+    finally:
+        prefetch_pool.shutdown(wait=False)
+        if score_pool is not None:
+            score_pool.shutdown(wait=False)
 
 
 if __name__ == "__main__":
