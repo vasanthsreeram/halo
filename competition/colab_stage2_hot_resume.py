@@ -268,15 +268,19 @@ def main():
         return collate
 
     use_weighted_loss = (args.speaker_weight > 1.0) or (args.time_weight > 1.0)
-    tok_cache: dict[int, float] = {}
+    weight_lut: torch.Tensor | None = None
     if use_weighted_loss:
-        # Build fast token-level multiplier table for <spkN> and timestamp brackets/digits
-        for tid in range(len(processor.tokenizer)):
-            piece = processor.tokenizer.decode([tid], skip_special_tokens=False)
-            if "spk" in piece or piece in ("<", ">"):
-                tok_cache[tid] = args.speaker_weight
-            elif piece.strip() and all(c in "0123456789.-[]" for c in piece.strip()):
-                tok_cache[tid] = args.time_weight
+        vocab_n = max(len(processor.tokenizer), int(model.config.get_text_config().vocab_size))
+        lut = torch.ones(vocab_n, dtype=torch.float32)
+        for spk_i in range(1, 11):
+            for tid in processor.tokenizer.encode(f"<spk{spk_i}>", add_special_tokens=False):
+                if tid < vocab_n:
+                    lut[tid] = args.speaker_weight
+        for sym in ("[", "]", ".", "-"):
+            for tid in processor.tokenizer.encode(sym, add_special_tokens=False):
+                if tid < vocab_n and lut[tid] == 1.0:
+                    lut[tid] = args.time_weight
+        weight_lut = lut.to("cuda")
 
     class DualCollatorTrainer(Trainer):
         def get_eval_dataloader(self, eval_dataset=None):
@@ -288,13 +292,12 @@ def main():
                 self.data_collator = orig
 
         def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-            if not use_weighted_loss or not model.training:
+            if weight_lut is None or not model.training:
                 return super().compute_loss(model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch)
             labels = inputs.get("labels")
             outputs = model(**{k: v for k, v in inputs.items() if k != "labels"})
             logits = outputs.logits[:, :-1, :].contiguous()
             shift_labels = labels[:, 1:].contiguous()
-            # Chunked weighted CE avoids materializing full [B, T, 262144] fp32 tensor
             flat_labels = shift_labels.view(-1)
             valid = flat_labels != -100
             if not valid.any():
@@ -303,11 +306,7 @@ def main():
             flat_logits = logits.view(-1, logits.shape[-1])[valid]
             valid_labels = flat_labels[valid]
             per_tok = torch.nn.functional.cross_entropy(flat_logits.float(), valid_labels, reduction="none")
-            weights = torch.ones_like(per_tok)
-            for idx_i, tid_val in enumerate(valid_labels.tolist()):
-                w = tok_cache.get(tid_val)
-                if w is not None:
-                    weights[idx_i] = w
+            weights = weight_lut[valid_labels]
             loss = (per_tok * weights).sum() / weights.sum().clamp(min=1.0)
             return (loss, outputs) if return_outputs else loss
 
