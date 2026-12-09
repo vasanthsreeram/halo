@@ -7,7 +7,8 @@ import random
 import sys
 from pathlib import Path
 
-from datasets import load_dataset
+import pyarrow.parquet as pq
+from huggingface_hub import hf_hub_download
 
 from competition.build_diar_dataset import (
     BASE_PROMPT,
@@ -181,20 +182,22 @@ def extract_long_meeting_evals(notsofar_eval_root: Path, max_meetings: int = 4, 
 
 
 def load_gsm8k_retention_rows(limit: int, rng: random.Random) -> list[dict]:
-    ds = load_dataset("openai/gsm8k", "main", split="train")
-    indices = list(range(len(ds)))
+    parquet_path = hf_hub_download("openai/gsm8k", "main/train-00000-of-00001.parquet", repo_type="dataset")
+    table = pq.read_table(parquet_path, columns=["question", "answer"])
+    questions = table["question"].to_pylist()
+    answers = table["answer"].to_pylist()
+    indices = list(range(len(questions)))
     rng.shuffle(indices)
     rows = []
     for idx in indices[:limit]:
-        item = ds[idx]
         rows.append(
             {
                 "messages": [
                     {
                         "role": "user",
-                        "content": f"{item['question']}\nSolve step by step and end with the final number after ####.",
+                        "content": f"{questions[idx]}\nSolve step by step and end with the final number after ####.",
                     },
-                    {"role": "assistant", "content": item["answer"]},
+                    {"role": "assistant", "content": answers[idx]},
                 ],
                 "audios": [],
                 "meta": json.dumps({"source": "gsm8k_retention", "split": "train"}),
