@@ -11,6 +11,7 @@ import subprocess
 import sys
 import wave
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -270,8 +271,11 @@ def extract_ami_windows(
     return rows, seen_speakers, seen_meetings
 
 
-def load_librispeech_pool(parquet_dirs: list[Path], max_utts_per_spk: int = 35) -> dict[str, list[tuple[np.ndarray, str]]]:
-    pool: dict[str, list[tuple[np.ndarray, str]]] = defaultdict(list)
+def load_librispeech_pool(
+    parquet_dirs: list[Path], max_utts_per_spk: int = 35, max_workers: int = 16
+) -> dict[str, list[tuple[np.ndarray, str]]]:
+    candidates: list[tuple[str, bytes, str]] = []
+    seen_per_spk: dict[str, int] = defaultdict(int)
     for d in parquet_dirs:
         if not d.exists():
             continue
@@ -284,16 +288,29 @@ def load_librispeech_pool(parquet_dirs: list[Path], max_utts_per_spk: int = 35) 
                 strict=True,
             ):
                 spk = str(spk_raw)
-                if len(pool[spk]) >= max_utts_per_spk:
+                if seen_per_spk[spk] >= max_utts_per_spk:
                     continue
                 clean = normalize_text(txt)
                 if not clean or len(clean.split()) < 3:
                     continue
                 raw_bytes = aud["bytes"] if isinstance(aud, dict) else aud
-                wav = decode_flac_or_wav_bytes(raw_bytes)
-                dur = wav.shape[0] / TARGET_SR
-                if 1.5 <= dur <= 7.5:
-                    pool[spk].append((wav, clean))
+                candidates.append((spk, raw_bytes, clean))
+                seen_per_spk[spk] += 1
+
+    def decode_one(item: tuple[str, bytes, str]) -> tuple[str, np.ndarray, str] | None:
+        spk, raw_bytes, clean = item
+        wav = decode_flac_or_wav_bytes(raw_bytes)
+        dur = wav.shape[0] / TARGET_SR
+        if 1.5 <= dur <= 7.5:
+            return spk, wav, clean
+        return None
+
+    pool: dict[str, list[tuple[np.ndarray, str]]] = defaultdict(list)
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for res in ex.map(decode_one, candidates):
+            if res is not None:
+                spk, wav, clean = res
+                pool[spk].append((wav, clean))
     return {k: v for k, v in pool.items() if v}
 
 
