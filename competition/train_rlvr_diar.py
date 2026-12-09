@@ -358,8 +358,9 @@ def main():
     parser.add_argument("--steps", type=int, default=240)
     parser.add_argument("--clips-per-step", type=int, default=4)
     parser.add_argument("--group-size", type=int, default=5)
-    parser.add_argument("--micro-batch-size", type=int, default=2)
-    parser.add_argument("--max-new-tokens", type=int, default=320)
+    parser.add_argument("--micro-batch-size", type=int, default=4)
+    parser.add_argument("--ppo-epochs", type=int, default=2)
+    parser.add_argument("--max-new-tokens", type=int, default=300)
     parser.add_argument("--lr", type=float, default=1.5e-5)
     parser.add_argument("--min-lr-ratio", type=float, default=0.15)
     parser.add_argument("--warmup-steps", type=int, default=12)
@@ -502,47 +503,46 @@ def main():
         model.eval()
         model.config.use_cache = True
 
-        # Encode unique clips once for greedy anchor (batch = c_cnt) and G-1 copies for sampled rollouts
-        # Keeping total rollout batch bounded and OOM-safe even on 80 GB H100.
-        all_prompts_flat: list[str] = []
-        all_audios_flat: list[np.ndarray] = []
+        # Encode unique clips ONCE on CPU (eliminates 9x redundant mel-spectrogram extraction!)
+        uniq_prompt_cpu = processor(
+            text=clip_prompts,
+            audio=clip_audios,
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
+        )
+        uniq_plen = uniq_prompt_cpu["input_ids"].shape[1]
+
+        def _repeat_batch(batch_dict: dict, repeats: int, batch_dim: int = c_cnt) -> dict:
+            out = {}
+            for k, v in batch_dict.items():
+                if isinstance(v, torch.Tensor) and v.shape[0] == batch_dim:
+                    out[k] = v.repeat_interleave(repeats, dim=0)
+                else:
+                    out[k] = v
+            return out
+
         all_metas_flat: list[dict] = []
+        for ci in range(c_cnt):
+            for _ in range(g):
+                all_metas_flat.append(clip_metas[ci])
 
         if args.greedy_anchor and g >= 2:
-            greedy_inp = processor(
-                text=clip_prompts,
-                audio=clip_audios,
-                return_tensors="pt",
-                padding=True,
-                add_special_tokens=False,
-            )
-            greedy_inp = {k: v.to("cuda") if hasattr(v, "to") else v for k, v in greedy_inp.items()}
-            g_plen = greedy_inp["input_ids"].shape[1]
+            greedy_inp = {k: v.to("cuda") if isinstance(v, torch.Tensor) else v for k, v in uniq_prompt_cpu.items()}
             with torch.inference_mode():
                 g_out = model.generate(
                     **greedy_inp,
                     max_new_tokens=args.max_new_tokens,
                     do_sample=False,
                     repetition_penalty=1.10,
+                    no_repeat_ngram_size=6,
                     eos_token_id=eos_ids,
                 )
-            greedy_comps = g_out[:, g_plen:].cpu()
+            greedy_comps = g_out[:, uniq_plen:].cpu()
             del g_out, greedy_inp
 
-            s_prompts, s_audios = [], []
-            for ci in range(c_cnt):
-                for _ in range(g - 1):
-                    s_prompts.append(clip_prompts[ci])
-                    s_audios.append(clip_audios[ci])
-            samp_inp = processor(
-                text=s_prompts,
-                audio=s_audios,
-                return_tensors="pt",
-                padding=True,
-                add_special_tokens=False,
-            )
-            samp_inp = {k: v.to("cuda") if hasattr(v, "to") else v for k, v in samp_inp.items()}
-            s_plen = samp_inp["input_ids"].shape[1]
+            samp_cpu = _repeat_batch(uniq_prompt_cpu, g - 1)
+            samp_inp = {k: v.to("cuda") if isinstance(v, torch.Tensor) else v for k, v in samp_cpu.items()}
             with torch.inference_mode():
                 s_out = model.generate(
                     **samp_inp,
@@ -551,41 +551,24 @@ def main():
                     temperature=args.temperature,
                     top_p=0.95,
                     repetition_penalty=1.08,
+                    no_repeat_ngram_size=6,
                     eos_token_id=eos_ids,
                 )
-            samp_comps = s_out[:, s_plen:].cpu()
-            del s_out, samp_inp
+            samp_comps = s_out[:, uniq_plen:].cpu()
+            del s_out, samp_inp, samp_cpu
 
             max_clen = max(greedy_comps.shape[1], samp_comps.shape[1], 1)
             comp_ids_cpu = torch.full((c_cnt * g, max_clen), pad_id, dtype=torch.long)
             for ci in range(c_cnt):
                 base_idx = ci * g
                 comp_ids_cpu[base_idx, : greedy_comps.shape[1]] = greedy_comps[ci]
-                all_prompts_flat.append(clip_prompts[ci])
-                all_audios_flat.append(clip_audios[ci])
-                all_metas_flat.append(clip_metas[ci])
                 for gi in range(g - 1):
                     s_idx = ci * (g - 1) + gi
                     comp_ids_cpu[base_idx + 1 + gi, : samp_comps.shape[1]] = samp_comps[s_idx]
-                    all_prompts_flat.append(clip_prompts[ci])
-                    all_audios_flat.append(clip_audios[ci])
-                    all_metas_flat.append(clip_metas[ci])
             del greedy_comps, samp_comps
         else:
-            for ci in range(c_cnt):
-                for _ in range(g):
-                    all_prompts_flat.append(clip_prompts[ci])
-                    all_audios_flat.append(clip_audios[ci])
-                    all_metas_flat.append(clip_metas[ci])
-            gen_inp = processor(
-                text=all_prompts_flat,
-                audio=all_audios_flat,
-                return_tensors="pt",
-                padding=True,
-                add_special_tokens=False,
-            )
-            gen_inp = {k: v.to("cuda") if hasattr(v, "to") else v for k, v in gen_inp.items()}
-            plen = gen_inp["input_ids"].shape[1]
+            rep_cpu = _repeat_batch(uniq_prompt_cpu, g)
+            gen_inp = {k: v.to("cuda") if isinstance(v, torch.Tensor) else v for k, v in rep_cpu.items()}
             with torch.inference_mode():
                 gen_out = model.generate(
                     **gen_inp,
@@ -594,10 +577,11 @@ def main():
                     temperature=args.temperature,
                     top_p=0.95,
                     repetition_penalty=1.08,
+                    no_repeat_ngram_size=6,
                     eos_token_id=eos_ids,
                 )
-            comp_ids_cpu = gen_out[:, plen:].cpu()
-            del gen_out, gen_inp
+            comp_ids_cpu = gen_out[:, uniq_plen:].cpu()
+            del gen_out, gen_inp, rep_cpu
 
         torch.cuda.empty_cache()
 
@@ -652,15 +636,9 @@ def main():
                 if tok in eos_ids:
                     seen_eos = True
 
-        # Stage prompt tensors on CPU and stream only micro-batch size `mb` to GPU at a time -> ~24 GB VRAM!
-        prompt_cpu = processor(
-            text=all_prompts_flat,
-            audio=all_audios_flat,
-            return_tensors="pt",
-            padding=True,
-            add_special_tokens=False,
-        )
-        prompt_len = prompt_cpu["input_ids"].shape[1]
+        # Reuse already-extracted audio features via repeat_interleave (zero extra CPU preprocessing!)
+        prompt_cpu = _repeat_batch(uniq_prompt_cpu, g)
+        prompt_len = uniq_plen
         full_ids_cpu = torch.cat([prompt_cpu["input_ids"], comp_ids_cpu], dim=1)
         full_attn_cpu = torch.cat([prompt_cpu["attention_mask"], comp_mask_cpu.long()], dim=1)
         full_cpu = dict(prompt_cpu)
@@ -669,53 +647,80 @@ def main():
         adv_flat_cpu = torch.tensor(adv_mat.reshape(-1), dtype=torch.float32)
 
         model.config.use_cache = False
-        if args.grad_ckpt:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-
-        optim.zero_grad(set_to_none=True)
         mb = max(1, min(args.micro_batch_size, total_b))
-        total_loss_val = 0.0
-        total_kl_val = 0.0
         norm_len = float(max(64, args.max_new_tokens))
 
-        for start in range(0, total_b, mb):
-            end = min(total_b, start + mb)
+        # Precompute reference & old-policy logprobs ONCE in fast inference_mode (enables multi-epoch clipped PPO!)
+        ref_lps_cpu = []
+        old_lps_cpu = []
+        ref_mb = min(total_b, max(mb * 2, 8))
+        model.eval()
+        for start in range(0, total_b, ref_mb):
+            end = min(total_b, start + ref_mb)
             sub_inputs = {
                 k: (v[start:end].to("cuda", non_blocking=True) if isinstance(v, torch.Tensor) and v.shape[0] == total_b else (v.to("cuda") if isinstance(v, torch.Tensor) else v))
                 for k, v in full_cpu.items()
             }
             sub_comp = comp_ids_cpu[start:end].to("cuda", non_blocking=True)
-            sub_mask = comp_mask_cpu[start:end].to("cuda", non_blocking=True)
-            sub_adv = adv_flat_cpu[start:end].to("cuda", non_blocking=True).unsqueeze(1)
+            with torch.inference_mode():
+                with model.disable_adapter():
+                    ref_lps_cpu.append(per_token_logprobs(model, sub_inputs, prompt_len, sub_comp).cpu())
+                old_lps_cpu.append(per_token_logprobs(model, sub_inputs, prompt_len, sub_comp).cpu())
+            del sub_inputs, sub_comp
+        ref_lp_all_cpu = torch.cat(ref_lps_cpu, dim=0)
+        old_lp_all_cpu = torch.cat(old_lps_cpu, dim=0)
+        del ref_lps_cpu, old_lps_cpu
 
-            with torch.no_grad(), model.disable_adapter():
-                ref_lp = per_token_logprobs(model, sub_inputs, prompt_len, sub_comp)
+        if args.grad_ckpt:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-            model.train()
-            pol_lp = per_token_logprobs(model, sub_inputs, prompt_len, sub_comp)
-            old_lp = pol_lp.detach()
+        total_loss_val = 0.0
+        total_kl_val = 0.0
+        grad_norm = 0.0
+        n_ppo_ep = max(1, args.ppo_epochs)
+        for _ppo_ep in range(n_ppo_ep):
+            optim.zero_grad(set_to_none=True)
+            ep_loss = 0.0
+            ep_kl = 0.0
+            for start in range(0, total_b, mb):
+                end = min(total_b, start + mb)
+                sub_inputs = {
+                    k: (v[start:end].to("cuda", non_blocking=True) if isinstance(v, torch.Tensor) and v.shape[0] == total_b else (v.to("cuda") if isinstance(v, torch.Tensor) else v))
+                    for k, v in full_cpu.items()
+                }
+                sub_comp = comp_ids_cpu[start:end].to("cuda", non_blocking=True)
+                sub_mask = comp_mask_cpu[start:end].to("cuda", non_blocking=True)
+                sub_adv = adv_flat_cpu[start:end].to("cuda", non_blocking=True).unsqueeze(1)
+                ref_lp = ref_lp_all_cpu[start:end].to("cuda", non_blocking=True)
+                old_lp = old_lp_all_cpu[start:end].to("cuda", non_blocking=True)
 
-            ratio = torch.exp((pol_lp - old_lp).clamp(-10.0, 10.0))
-            clipped_ratio = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
-            pg_obj = torch.minimum(ratio * sub_adv, clipped_ratio * sub_adv)
+                model.train()
+                pol_lp = per_token_logprobs(model, sub_inputs, prompt_len, sub_comp)
 
-            log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
-            kl = torch.exp(log_ratio) - log_ratio - 1.0
-            token_loss = -pg_obj + args.kl_beta * kl
-            weight_scale = float(end - start) / float(total_b)
-            mb_loss = ((token_loss * sub_mask).sum(dim=1) / norm_len).mean() * weight_scale
-            mb_loss.backward()
+                ratio = torch.exp((pol_lp - old_lp).clamp(-10.0, 10.0))
+                clipped_ratio = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                pg_obj = torch.minimum(ratio * sub_adv, clipped_ratio * sub_adv)
 
-            total_loss_val += float(mb_loss.item())
-            total_kl_val += float((kl * sub_mask).sum().item() / sub_mask.sum().clamp(min=1.0).item()) * weight_scale
-            del sub_inputs, sub_comp, sub_mask, sub_adv, ref_lp, pol_lp, old_lp, ratio, clipped_ratio, pg_obj, log_ratio, kl, token_loss, mb_loss
+                log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
+                kl = torch.exp(log_ratio) - log_ratio - 1.0
+                token_loss = -pg_obj + args.kl_beta * kl
+                weight_scale = float(end - start) / float(total_b)
+                mb_loss = ((token_loss * sub_mask).sum(dim=1) / norm_len).mean() * weight_scale
+                mb_loss.backward()
 
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
-        optim.step()
+                ep_loss += float(mb_loss.item())
+                ep_kl += float((kl * sub_mask).sum().item() / sub_mask.sum().clamp(min=1.0).item()) * weight_scale
+                del sub_inputs, sub_comp, sub_mask, sub_adv, ref_lp, pol_lp, old_lp, ratio, clipped_ratio, pg_obj, log_ratio, kl, token_loss, mb_loss
+
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
+            optim.step()
+            total_loss_val = ep_loss
+            total_kl_val = ep_kl
+
         scheduler.step()
         cur_lr = float(scheduler.get_last_lr()[0])
 
-        del full_cpu, prompt_cpu, full_ids_cpu, full_attn_cpu, comp_ids_cpu, comp_mask_cpu
+        del full_cpu, prompt_cpu, uniq_prompt_cpu, full_ids_cpu, full_attn_cpu, comp_ids_cpu, comp_mask_cpu, ref_lp_all_cpu, old_lp_all_cpu
 
         rec = {
             "step": step,

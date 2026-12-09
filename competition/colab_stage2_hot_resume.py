@@ -12,7 +12,6 @@ import re
 import sys
 from pathlib import Path
 
-import bitsandbytes as bnb
 import numpy as np
 import torch
 from datasets import load_dataset
@@ -174,13 +173,15 @@ def main():
         )
     model.config.use_cache = False
 
-    # Freeze ONLY vision tower; train ALL Audio Conformer + Audio Projector + LLM weights natively!
+    # Freeze vision tower AND 262k vocab embedding tables (2.75B params, protecting general vocab/GSM8K);
+    # train 100% of Audio Conformer + Audio Projector + ALL 35 LLM transformer blocks (~2.18B full-rank params)
+    # with native PyTorch fused fp32-state AdamW (~40 GB static / 96 GB Blackwell -> ~68 GB peak with gc=False!).
     audio_decay, audio_nodecay, llm_decay, llm_nodecay = [], [], [], []
     trainable_n = 0
     total_n = 0
     for name, param in model.named_parameters():
         total_n += param.numel()
-        if "vision_tower" in name or "embed_vision" in name:
+        if any(k in name for k in ("vision_tower", "embed_vision", "embed_tokens", "lm_head")):
             param.requires_grad = False
             continue
         param.requires_grad = True
@@ -198,8 +199,7 @@ def main():
     )
     sys.stdout.flush()
 
-    # bitsandbytes AdamW8bit (2 B/param -> ~29 GB static / 96 GB Blackwell -> bs=6 ga=3 gc=False fits with ~24 GB headroom!)
-    optimizer = bnb.optim.AdamW8bit(
+    optimizer = torch.optim.AdamW(
         [
             {"params": audio_decay, "lr": args.audio_lr, "weight_decay": 0.01},
             {"params": audio_nodecay, "lr": args.audio_lr, "weight_decay": 0.0},
@@ -208,6 +208,7 @@ def main():
         ],
         betas=(0.9, 0.95),
         eps=1e-8,
+        fused=True,
     )
 
     def make_collate(is_train: bool):
