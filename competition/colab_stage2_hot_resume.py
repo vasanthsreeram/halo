@@ -6,9 +6,12 @@ TRUE zero-break full-state checkpointing (full weights + optimizer + scheduler +
 
 import argparse
 import contextlib
+import gc
 import json
+import os
 import random
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -113,6 +116,9 @@ def main():
     parser.add_argument("--hard-libri-cap", type=int, default=2200)
     parser.add_argument("--speaker-weight", type=float, default=1.0, help="Upweight <spkN> tokens in CE loss (e.g. 3.0)")
     parser.add_argument("--time-weight", type=float, default=1.0, help="Upweight [SS.S-EE.E] timestamp tokens in CE loss (e.g. 1.8)")
+    parser.add_argument("--lab-dir", type=Path, default=Path("/content/halo_lab"))
+    parser.add_argument("--lab-out-json", type=Path, default=None)
+    parser.add_argument("--skip-lab-eval", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=108)
     args = parser.parse_args()
 
@@ -369,6 +375,41 @@ def main():
     processor.save_pretrained(final_dir)
     sys.stdout.write(f"STAGE2_AUG_FFT_COMPLETE saved={final_dir}\n")
     sys.stdout.flush()
+
+    if not args.skip_lab_eval and (args.lab_dir / "manifest.json").is_file():
+        eval_script = Path("/content/halo-work/competition/eval_audio_lab.py")
+        if not eval_script.is_file():
+            eval_script = Path(__file__).resolve().parent / "eval_audio_lab.py"
+        if eval_script.is_file():
+            lab_out = args.lab_out_json or (args.out_dir / "halo_lab_preds.json")
+            del trainer, model, optimizer
+            gc.collect()
+            torch.cuda.empty_cache()
+            env = dict(os.environ)
+            env["PYTHONPATH"] = f"/content/halo-work:{env.get('PYTHONPATH', '')}".rstrip(":")
+            sys.stdout.write(f"RUNNING_POST_TRAIN_AUDIO_LAB script={eval_script} out={lab_out}\n")
+            sys.stdout.flush()
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-u",
+                    str(eval_script),
+                    "--model",
+                    str(final_dir),
+                    "--base-model",
+                    args.base_model,
+                    "--lab-dir",
+                    str(args.lab_dir),
+                    "--num-beams",
+                    "2",
+                    "--repetition-penalty",
+                    "1.10",
+                    "--out-json",
+                    str(lab_out),
+                ],
+                env=env,
+                check=True,
+            )
 
 
 if __name__ == "__main__":
