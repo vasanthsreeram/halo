@@ -185,7 +185,23 @@ def load_base_with_sft_and_rl_lora(
         torch.backends.cuda.enable_mem_efficient_sdp(True)
     attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
 
-    if sft_adapter and not _is_peft_adapter(sft_adapter):
+    is_adapter = False
+    if sft_adapter:
+        local_p = Path(sft_adapter)
+        if local_p.exists():
+            is_adapter = (local_p / "adapter_config.json").is_file()
+        else:
+            is_adapter = _is_peft_adapter(sft_adapter)
+            if not is_adapter:
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    hf_hub_download(repo_id=sft_adapter, filename="adapter_config.json", repo_type="model")
+                    is_adapter = True
+                except Exception:
+                    is_adapter = False
+
+    if sft_adapter and not is_adapter:
         sys.stdout.write(f"LOAD_MERGED_SFT_BASE model={sft_adapter}\n")
         sys.stdout.flush()
         model = AutoModelForMultimodalLM.from_pretrained(
@@ -194,6 +210,10 @@ def load_base_with_sft_and_rl_lora(
             device_map="cuda",
             attn_implementation=attn_impl,
         )
+        if hasattr(model, "peft_config"):
+            sys.stdout.write("DETECTED_AUTO_PEFT_UNMERGED -> merging before RL LoRA!\n")
+            sys.stdout.flush()
+            model = model.merge_and_unload()
     else:
         model = AutoModelForMultimodalLM.from_pretrained(
             base_model,
@@ -205,6 +225,8 @@ def load_base_with_sft_and_rl_lora(
             sys.stdout.write(f"MERGE_SFT_ADAPTER adapter={sft_adapter}\n")
             sys.stdout.flush()
             model = PeftModel.from_pretrained(model, sft_adapter).merge_and_unload()
+
+    assert not hasattr(model, "peft_config"), "Base SFT model still carries unmerged peft_config!"
 
     if resume_adapter_dir is not None and (resume_adapter_dir / "adapter_config.json").is_file():
         sys.stdout.write(f"HOT_RESUME_RL_ADAPTER from={resume_adapter_dir}\n")
