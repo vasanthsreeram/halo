@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from datasets import load_dataset
+from huggingface_hub import HfApi
+from peft import PeftModel
 from scipy.io import wavfile
 from scipy.optimize import linear_sum_assignment
 from scipy.signal import resample_poly
@@ -266,58 +268,116 @@ def evaluate_model_once(model, processor, dataset, max_samples: int, batch_size:
     }
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, required=True)
-    parser.add_argument("--base-model", type=str, default="google/gemma-4-E2B-it")
-    parser.add_argument("--eval-dataset", type=str, required=True)
-    parser.add_argument("--split", type=str, default="train")
-    parser.add_argument("--seeds", type=str, default="42,43,44")
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--max-samples", type=int, default=0)
-    parser.add_argument("--max-new-tokens", type=int, default=384)
-    parser.add_argument("--out-json", type=Path, required=True)
-    args = parser.parse_args()
+def _is_peft_adapter(model_id: str) -> bool:
+    local = Path(model_id)
+    if local.exists():
+        return (local / "adapter_config.json").is_file()
+    try:
+        files = HfApi().list_repo_files(repo_id=model_id, repo_type="model")
+    except Exception:
+        return False
+    return "adapter_config.json" in files
 
-    t0 = time.time()
-    processor = AutoProcessor.from_pretrained(args.base_model)
-    processor.tokenizer.padding_side = "left"
-    model = AutoModelForMultimodalLM.from_pretrained(
-        args.model,
-        dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation="sdpa",
-    )
+
+def load_eval_model(model_id: str, base_model_id: str):
+    if _is_peft_adapter(model_id):
+        base = AutoModelForMultimodalLM.from_pretrained(
+            base_model_id,
+            dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation="sdpa",
+        )
+        model = PeftModel.from_pretrained(base, model_id).merge_and_unload()
+    else:
+        model = AutoModelForMultimodalLM.from_pretrained(
+            model_id,
+            dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation="sdpa",
+        )
     model.eval()
+    return model
 
-    ds = load_dataset(args.eval_dataset, split=args.split)
-    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+
+def score_model_report(model_id: str, base_model_id: str, processor, ds, args, seeds: list[int]) -> dict:
+    t0 = time.time()
+    model = load_eval_model(model_id, base_model_id)
     per_seed = [
         evaluate_model_once(model, processor, ds, args.max_samples, args.batch_size, args.max_new_tokens, seed)
         for seed in seeds
     ]
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     mean_cp = float(np.mean([r["overall"]["cp_wer_pct"] for r in per_seed]))
     mean_tcp = float(np.mean([r["overall"]["tcp_wer_pct"] for r in per_seed]))
     mean_der = float(np.mean([r["overall"]["der_pct"] for r in per_seed]))
-    mean_acc = round(100.0 - mean_cp, 2)
+    mean_cnt = float(np.mean([r["overall"]["count_acc_pct"] for r in per_seed]))
+    std_cp = float(np.std([r["overall"]["cp_wer_pct"] for r in per_seed]))
+    std_der = float(np.std([r["overall"]["der_pct"] for r in per_seed]))
 
-    report = {
-        "model": args.model,
+    return {
+        "model": model_id,
         "eval_dataset": args.eval_dataset,
         "seeds": seeds,
         "elapsed_sec": round(time.time() - t0, 1),
         "mean_overall": {
             "cp_wer_pct": round(mean_cp, 2),
-            "word_acc_pct": mean_acc,
+            "cp_wer_std": round(std_cp, 2),
+            "word_acc_pct": round(100.0 - mean_cp, 2),
             "tcp_wer_pct": round(mean_tcp, 2),
             "der_pct": round(mean_der, 2),
+            "der_std": round(std_der, 2),
+            "count_acc_pct": round(mean_cnt, 2),
         },
         "per_seed": per_seed,
     }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", type=str, required=True)
+    parser.add_argument("--trained-model", type=str, default=None)
+    parser.add_argument("--base-model", type=str, default="google/gemma-4-E2B-it")
+    parser.add_argument("--eval-dataset", type=str, required=True)
+    parser.add_argument("--split", type=str, default="train")
+    parser.add_argument("--seeds", type=str, default="42,43,44")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--max-samples", type=int, default=0)
+    parser.add_argument("--max-new-tokens", type=int, default=384)
+    parser.add_argument("--out-json", type=Path, required=True)
+    args = parser.parse_args()
+
+    processor = AutoProcessor.from_pretrained(args.base_model)
+    processor.tokenizer.padding_side = "left"
+    ds = load_dataset(args.eval_dataset, split=args.split)
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+
+    primary = score_model_report(args.model, args.base_model, processor, ds, args, seeds)
+    if args.trained_model:
+        trained = score_model_report(args.trained_model, args.base_model, processor, ds, args, seeds)
+        b_m = primary["mean_overall"]
+        t_m = trained["mean_overall"]
+        report = {
+            "base": primary,
+            "trained": trained,
+            "delta": {
+                "cp_wer_delta_pct": round(t_m["cp_wer_pct"] - b_m["cp_wer_pct"], 2),
+                "word_acc_gain_pct": round(t_m["word_acc_pct"] - b_m["word_acc_pct"], 2),
+                "tcp_wer_delta_pct": round(t_m["tcp_wer_pct"] - b_m["tcp_wer_pct"], 2),
+                "der_delta_pct": round(t_m["der_pct"] - b_m["der_pct"], 2),
+                "count_acc_gain_pct": round(t_m["count_acc_pct"] - b_m["count_acc_pct"], 2),
+            },
+        }
+        summary = {"base": b_m, "trained": t_m, "delta": report["delta"]}
+    else:
+        report = primary
+        summary = primary["mean_overall"]
+
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    sys.stdout.write(json.dumps(report["mean_overall"], indent=2) + "\n")
+    sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     sys.stdout.flush()
 
 

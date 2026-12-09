@@ -20,6 +20,11 @@ import pyarrow.parquet as pq
 from scipy.io import wavfile
 from scipy.signal import resample_poly
 
+try:
+    import soundfile as sf
+except ImportError:
+    sf = None
+
 TARGET_SR = 16000
 
 BASE_PROMPT = (
@@ -79,6 +84,15 @@ def decode_audio_bytes_to_16k(raw_bytes: bytes) -> np.ndarray:
 
 
 def decode_flac_or_wav_bytes(raw_bytes: bytes) -> np.ndarray:
+    if sf is not None:
+        arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=-1)
+        if sr != TARGET_SR and arr.size > 0:
+            g = math.gcd(int(sr), TARGET_SR)
+            arr = resample_poly(arr, TARGET_SR // g, int(sr) // g).astype(np.float32)
+        return np.ascontiguousarray(arr, dtype=np.float32)
     if raw_bytes[:4] == b"RIFF":
         return decode_audio_bytes_to_16k(raw_bytes)
     proc = subprocess.run(
