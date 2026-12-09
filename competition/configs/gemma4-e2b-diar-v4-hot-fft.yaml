@@ -1,0 +1,55 @@
+model_name_or_path: /tmp/gemma4-e2b-v3-merged
+
+dataset:
+- vasanth009/halo-gemma4-clean-train@train
+conversation_field: messages
+test_size: 0.02
+
+attn_implementation: sdpa
+use_liger_kernel: true
+packing: false
+max_length: 1536
+gradient_checkpointing: false
+
+# Full fine-tuning of Audio Conformer + Audio Projector + LLM (Vision frozen)
+# bf16=true + adamw_torch_fused auto-enables Halo AdamWBF16 (stochastic rounding, 4B/param) -> ~67GB peak / 96GB Blackwell
+use_peft: false
+bf16: true
+freeze_layers_patterns:
+- "model.vision_tower.*"
+- "model.embed_vision.*"
+
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 8
+gradient_accumulation_steps: 4
+num_train_epochs: 2.0
+
+optim: adamw_torch_fused
+tf32: true
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 50
+weight_decay: 0.01
+
+# Full resumable checkpoints (weights + optimizer + scheduler + RNG) synced to Hub every 400 steps
+save_strategy: steps
+save_steps: 400
+eval_strategy: steps
+eval_steps: 400
+save_total_limit: 2
+save_only_model: false
+hub_strategy: checkpoint
+output_dir: /tmp/gemma4-e2b-diar-v4-hot-fft
+
+logging_steps: 10
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 10
+dataloader_pin_memory: true
+dataloader_prefetch_factor: 4
+seed: 42
+
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+pad_token: <pad>
