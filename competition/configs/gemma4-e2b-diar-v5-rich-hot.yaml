@@ -12,15 +12,18 @@ max_length: 1536
 gradient_checkpointing: false
 
 # Stage-3 Hot-Resume Full Fine-Tune on 25k rich real-meeting corpus (85% adaptive AMI SDM + 4-mic NOTSOFAR)
+# Freeze vision + 2.75B 262k-vocab embedding tables (protects GSM8K + frees 16.5GB VRAM for bs=8 gc=false!)
 use_peft: false
 bf16: true
 freeze_layers_patterns:
 - "model.vision_tower.*"
 - "model.embed_vision.*"
+- "model.language_model.embed_tokens.weight"
+- "model.language_model.embed_tokens_per_layer.weight"
 
-per_device_train_batch_size: 4
+per_device_train_batch_size: 8
 per_device_eval_batch_size: 8
-gradient_accumulation_steps: 4
+gradient_accumulation_steps: 2
 num_train_epochs: 1.5
 
 optim: adamw_torch_fused
