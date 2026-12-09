@@ -8,6 +8,7 @@ import multiprocessing
 import random
 import re
 import sys
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -17,7 +18,9 @@ import peft  # noqa: F401
 import torch
 import transformers
 import yaml
+from peft import LoraConfig, get_peft_model
 from ruamel.yaml import YAML
+from torch import nn
 from transformers import AutoProcessor  # noqa: F401
 from trl import ModelConfig, SFTConfig
 
@@ -44,8 +47,11 @@ from competition.tone_augment import (  # noqa: E402
     estimate_median_f0,
 )
 from competition.train_rlvr_diar import (  # noqa: E402
+    MaskedPLEAdapter,
     _build_curriculum_pool,
+    attach_ple_adapter,
     build_completion_mask,
+    collect_ple_active_ids,
     compute_mcar_reward,
     format_step_log,
     score_rollouts_parallel,
@@ -609,6 +615,322 @@ def test_v6_sft_yaml_schema_validation() -> None:
     assert "model.vision_tower.*" in v6_cfg["freeze_layers_patterns"]
 
 
+def test_masked_ple_adapter_lifecycle_and_merge() -> None:
+    torch.manual_seed(1234)
+    vocab_size = 512
+    emb_dim = 35 * 8
+    embed_scale = 16.0
+
+    class ScaledEmbedding(nn.Embedding):
+        def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int, scale: float) -> None:
+            super().__init__(num_embeddings, embedding_dim, padding_idx=padding_idx)
+            self.scalar_embed_scale = scale
+            self.embed_scale = nn.Buffer(torch.tensor(scale), persistent=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)
+
+    class MockLanguageModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens_per_layer = ScaledEmbedding(vocab_size, emb_dim, padding_idx=0, scale=embed_scale)
+
+    class MockMultimodalModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = MockLanguageModel()
+
+    mock_model = MockMultimodalModel()
+    base_emb = mock_model.language_model.embed_tokens_per_layer
+    orig_weight = base_emb.weight.detach().clone()
+
+    active_ids = [0, 3, 7, 15, 42, 128, 255, 311]
+    inactive_ids = [i for i in range(vocab_size) if i not in set(active_ids)]
+    all_ids = torch.arange(vocab_size, dtype=torch.long)
+    active_t = torch.tensor(active_ids, dtype=torch.long)
+    inactive_t = torch.tensor(inactive_ids, dtype=torch.long)
+
+    with torch.no_grad():
+        base_out_all = base_emb(all_ids).clone()
+
+    adapter = attach_ple_adapter(mock_model, active_ids=active_ids, r=8, ple_scale=1.0)
+    assert mock_model.language_model.embed_tokens_per_layer is adapter
+    assert adapter.weight is base_emb.weight
+    assert not adapter.weight.requires_grad
+    assert adapter.padding_idx == 0
+    assert adapter.num_embeddings == vocab_size
+    assert adapter.embedding_dim == emb_dim
+    assert abs(float(adapter.embed_scale) - embed_scale) < 1e-6
+
+    # 1. Initial output delta must be bit-exact 0.0 across all tokens (active + inactive).
+    with torch.no_grad():
+        init_out_all = adapter(all_ids)
+    assert torch.equal(init_out_all, base_out_all), "Initial MaskedPLEAdapter delta is not bit-exact 0.0!"
+
+    # 2. Backward + optimizer step on mixed active (including pad_token_id=0) and inactive tokens.
+    optim = torch.optim.AdamW(adapter.trainable_parameters(), lr=5e-2, weight_decay=0.0)
+    batch_ids = torch.tensor([[0, 3, 1, 2, 7, 42, 99, 255], [15, 128, 311, 500, 501, 0, 42, 17]], dtype=torch.long)
+    target = torch.randn((batch_ids.shape[0], batch_ids.shape[1], emb_dim), dtype=torch.float32)
+
+    for _ in range(3):
+        optim.zero_grad(set_to_none=True)
+        out = adapter(batch_ids)
+        loss = nn.functional.mse_loss(out, target)
+        loss.backward()
+        assert base_emb.weight.grad is None
+        optim.step()
+
+    assert torch.equal(base_emb.weight.data, orig_weight), "Frozen base_emb.weight mutated during training!"
+    with torch.no_grad():
+        adapted_out_all = adapter(all_ids)
+    assert torch.equal(adapted_out_all[inactive_t], base_out_all[inactive_t]), (
+        "Inactive rows drifted from bit-exact 0.0 delta!"
+    )
+    active_diff = (adapted_out_all[active_t] - base_out_all[active_t]).abs()
+    assert float(active_diff.max().item()) > 1e-2, "Active rows failed to update!"
+    assert float((adapted_out_all[0] - base_out_all[0]).abs().max().item()) > 1e-2, "pad_token_id=0 failed to update!"
+
+    # Inactive-only backward must produce zero gradient and leave parameters untouched.
+    prev_a = adapter.ple_A.detach().clone()
+    prev_b = adapter.ple_B.detach().clone()
+    optim.zero_grad(set_to_none=True)
+    inactive_batch = torch.tensor([[1, 2, 5, 99, 500]], dtype=torch.long)
+    out_inact = adapter(inactive_batch)
+    assert not out_inact.requires_grad, "CPU inactive-only forward should short-circuit to frozen base_emb"
+    assert torch.equal(adapter.ple_A.detach(), prev_a)
+    assert torch.equal(adapter.ple_B.detach(), prev_b)
+
+    # 3. disabled() context manager must return bit-exact unmodified base output and restore cleanly on exception.
+    with torch.no_grad(), adapter.disabled():
+        disabled_out_all = adapter(all_ids)
+    assert torch.equal(disabled_out_all, base_out_all), "disabled() output did not match frozen base_emb!"
+    with torch.no_grad():
+        assert torch.equal(adapter(all_ids), adapted_out_all), "Adapter did not re-enable after disabled()!"
+    try:
+        with adapter.disabled():
+            raise RuntimeError("expected test error")
+    except RuntimeError:
+        pass
+    with torch.no_grad():
+        assert torch.equal(adapter(all_ids), adapted_out_all), "Adapter stayed disabled after exception!"
+
+    # 4. Checkpoint save/restore round-trip parity.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ckpt_file = Path(tmpdir) / "ple_adapter.pt"
+        torch.save(adapter.checkpoint_state(), ckpt_file)
+        loaded_state = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+        clone_emb = ScaledEmbedding(vocab_size, emb_dim, padding_idx=0, scale=embed_scale)
+        clone_emb.weight.data.copy_(orig_weight)
+        restored = MaskedPLEAdapter(clone_emb, active_ids=loaded_state["active_ids"], r=loaded_state["r"])
+        restored.load_checkpoint_state(loaded_state)
+        with torch.no_grad():
+            assert torch.equal(restored(all_ids), adapted_out_all), "Restored PLE checkpoint output mismatch!"
+
+    # 5. merge_into_base() must produce equivalent outputs (<1e-5 active, 0.0 inactive) and unwrap cleanly.
+    unwrapped = adapter.merge_into_base()
+    assert unwrapped is base_emb
+    assert mock_model.language_model.embed_tokens_per_layer is base_emb
+    assert isinstance(mock_model.language_model.embed_tokens_per_layer, ScaledEmbedding)
+    assert torch.equal(base_emb.weight.data[inactive_t], orig_weight[inactive_t]), (
+        "merge_into_base() modified inactive rows!"
+    )
+
+    with torch.no_grad():
+        merged_out_all = mock_model.language_model.embed_tokens_per_layer(all_ids)
+    assert torch.equal(merged_out_all[inactive_t], adapted_out_all[inactive_t]), (
+        "Post-merge inactive outputs not bit-exact!"
+    )
+    max_err_active = float((merged_out_all[active_t] - adapted_out_all[active_t]).abs().max().item())
+    max_err_all = float((merged_out_all - adapted_out_all).abs().max().item())
+    assert max_err_active < 1e-5, f"Post-merge active max_abs_err too high: {max_err_active}"
+    assert max_err_all < 1e-5, f"Post-merge overall max_abs_err too high: {max_err_all}"
+
+    # Second merge_into_base() call must be safely idempotent (no double-adding).
+    adapter.merge_into_base()
+    with torch.no_grad():
+        assert torch.equal(mock_model.language_model.embed_tokens_per_layer(all_ids), merged_out_all)
+
+    # 6. Plain nn.Embedding (without embed_scale) must also work and merge cleanly.
+    plain_emb = nn.Embedding(64, 32)
+    plain_adapter = MaskedPLEAdapter(plain_emb, active_ids=[0, 5, 10], r=4, ple_scale=0.5)
+    assert not hasattr(plain_adapter, "embed_scale")
+    with torch.no_grad():
+        plain_adapter.ple_B.fill_(0.25)
+        pre_plain = plain_adapter(torch.arange(64)).clone()
+    plain_adapter.merge_into_base()
+    with torch.no_grad():
+        post_plain = plain_emb(torch.arange(64))
+    assert float((post_plain - pre_plain).abs().max().item()) < 1e-5
+
+    # 7. bfloat16 base embedding with float32 PLE params preserves bf16 dtype, bit-exact inactive rows, and clean merge.
+    bf16_emb = ScaledEmbedding(64, 32, padding_idx=0, scale=16.0).to(torch.bfloat16)
+    bf16_orig_w = bf16_emb.weight.detach().clone()
+    bf16_adapter = MaskedPLEAdapter(bf16_emb, active_ids=[0, 4, 9], r=4, ple_scale=1.0)
+    with torch.no_grad():
+        assert torch.equal(bf16_adapter(torch.arange(64)), bf16_emb(torch.arange(64)))
+        bf16_adapter.ple_B.fill_(0.1)
+        pre_bf16 = bf16_adapter(torch.arange(64)).clone()
+    assert pre_bf16.dtype == torch.bfloat16
+    bf16_inact = torch.tensor([i for i in range(64) if i not in (0, 4, 9)], dtype=torch.long)
+    bf16_adapter.merge_into_base()
+    with torch.no_grad():
+        post_bf16 = bf16_emb(torch.arange(64))
+    assert torch.equal(bf16_emb.weight.data[bf16_inact], bf16_orig_w[bf16_inact])
+    assert torch.equal(post_bf16[bf16_inact], pre_bf16[bf16_inact])
+    assert float((post_bf16.float() - pre_bf16.float()).abs().max().item()) < 5e-2
+
+
+def test_collect_ple_active_ids_and_gemma4_peft_merge() -> None:
+    vocab_size = 256
+
+    class MockTokenizer:
+        pad_token_id = 0
+        unk_token_id = 1
+
+        def __init__(self) -> None:
+            self._tok2id: dict[str, int] = {
+                "<pad>": 0,
+                "<unk>": 1,
+                "[": 2,
+                "]": 3,
+                "-": 4,
+                ".": 5,
+                "\n": 6,
+            }
+            nxt = 10
+            for i in range(1, 9):
+                self._tok2id[f"<spk{i}>"] = nxt
+                nxt += 1
+            for d in range(10):
+                self._tok2id[str(d)] = nxt
+                nxt += 1
+            for word in ("hello", "world", "meeting", "rareword", "ultrarare", "oov_high"):
+                self._tok2id[word] = nxt
+                nxt += 1
+            self._tok2id["oov_high"] = vocab_size + 10
+
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return self._tok2id.get(token, self.unk_token_id)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            if text in self._tok2id:
+                return [self._tok2id[text]]
+            ids = []
+            for part in text.replace("\n", " \n ").split(" "):
+                if not part:
+                    continue
+                if part in self._tok2id:
+                    ids.append(self._tok2id[part])
+                elif part.isdigit():
+                    ids.extend(self._tok2id[ch] for ch in part)
+            return ids
+
+        def __call__(self, texts: list[str], add_special_tokens: bool = False) -> dict[str, list[list[int]]]:
+            return {"input_ids": [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]}
+
+    tok = MockTokenizer()
+    fake_ds = [
+        {
+            "messages": [
+                {"role": "user", "content": [{"type": "audio"}]},
+                {"role": "assistant", "content": "hello world hello meeting oov_high"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": [{"type": "audio"}]},
+                {"role": "assistant", "content": "hello world meeting rareword"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": [{"type": "audio"}]},
+                {"role": "assistant", "content": "hello ultrarare"},
+            ]
+        },
+    ]
+    active = collect_ple_active_ids(tok, fake_ds, vocab_size=vocab_size, ple_vocab_size=3, pad_id=0)
+    active_set = set(active)
+    assert active == sorted(active)
+    assert all(0 <= tid < vocab_size for tid in active)
+    assert 0 in active_set  # pad_token_id audio anchor
+    for sym in ("<spk1>", "<spk8>", "[", "]", "-", ".", "\n", "0", "9"):
+        assert tok.convert_tokens_to_ids(sym) in active_set, f"Missing mandatory symbol {sym}"
+    # Top 3 transcript tokens are hello (4), world (2), meeting (2); ultrarare (1) should be excluded.
+    assert tok.convert_tokens_to_ids("hello") in active_set
+    assert tok.convert_tokens_to_ids("world") in active_set
+    assert tok.convert_tokens_to_ids("meeting") in active_set
+    assert tok.convert_tokens_to_ids("ultrarare") not in active_set
+
+    # If transformers 5.x Gemma4ForCausalLM is available, verify full PeftModel + MaskedPLEAdapter + save/reload!
+    if hasattr(transformers, "Gemma4TextConfig") and hasattr(transformers, "Gemma4ForCausalLM"):
+        torch.manual_seed(77)
+        tcfg = transformers.Gemma4TextConfig(
+            vocab_size=64,
+            vocab_size_per_layer_input=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            global_head_dim=8,
+            hidden_size_per_layer_input=8,
+            layer_types=["sliding_attention", "full_attention"],
+            pad_token_id=0,
+        )
+        base_m = transformers.Gemma4ForCausalLM(tcfg)
+        base_m.eval()
+        inp = torch.tensor([[0, 2, 5, 11, 20, 31]], dtype=torch.long)
+        with torch.no_grad():
+            ref_logits_true = base_m(input_ids=inp).logits.clone()
+
+        pm = get_peft_model(
+            base_m,
+            LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, bias="none", target_modules="all-linear", task_type="CAUSAL_LM"),
+        )
+        ple = attach_ple_adapter(pm, active_ids=[0, 2, 5, 11], r=4, ple_scale=1.0)
+        ple_params = ple.trainable_parameters()
+        ple_ids = {id(p) for p in ple_params}
+        lora_params = [p for p in pm.parameters() if p.requires_grad and id(p) not in ple_ids]
+        opt = torch.optim.AdamW(
+            [{"params": lora_params, "weight_decay": 0.01}, {"params": ple_params, "weight_decay": 0.0}],
+            lr=1e-2,
+        )
+        pm.train()
+        for _ in range(2):
+            opt.zero_grad(set_to_none=True)
+            loss = pm(input_ids=inp).logits.pow(2).mean()
+            loss.backward()
+            opt.step()
+
+        pm.eval()
+        with torch.no_grad():
+            with pm.disable_adapter(), ple.disabled():
+                ref_logits_disabled = pm(input_ids=inp).logits.clone()
+            adapted_logits = pm(input_ids=inp).logits.clone()
+
+        assert float((ref_logits_disabled - ref_logits_true).abs().max().item()) < 1e-5
+        assert float((adapted_logits - ref_logits_true).abs().max().item()) > 1e-4
+
+        ple.merge_into_base()
+        merged_m = pm.merge_and_unload()
+        merged_m.eval()
+        with torch.no_grad():
+            merged_logits = merged_m(input_ids=inp).logits.clone()
+        assert float((merged_logits - adapted_logits).abs().max().item()) < 1e-4
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            merged_m.save_pretrained(tmpdir)
+            reloaded_m = transformers.Gemma4ForCausalLM.from_pretrained(tmpdir)
+            reloaded_m.eval()
+            state_keys = set(reloaded_m.state_dict().keys())
+            assert not any("ple_A" in k or "ple_B" in k or "id_to_slot" in k for k in state_keys)
+            with torch.no_grad():
+                reloaded_logits = reloaded_m(input_ids=inp).logits.clone()
+            assert float((reloaded_logits - merged_logits).abs().max().item()) < 1e-5
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -618,6 +940,8 @@ def main() -> None:
         test_v6_dataset_multiturn_and_close_f0,
         test_eval_tone_invariance_aggregation,
         test_v6_sft_yaml_schema_validation,
+        test_masked_ple_adapter_lifecycle_and_merge,
+        test_collect_ple_active_ids_and_gemma4_peft_merge,
     ]
     for fn in tests:
         fn()

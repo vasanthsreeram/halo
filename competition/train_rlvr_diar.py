@@ -15,6 +15,7 @@ High-utilization upgrades in v4:
 """
 
 import argparse
+import contextlib
 import gc
 import json
 import math
@@ -24,7 +25,8 @@ import re
 import shutil
 import sys
 import time
-from collections import defaultdict
+import weakref
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -35,6 +37,7 @@ from datasets import load_dataset
 from huggingface_hub import HfApi, hf_hub_download
 from peft import LoraConfig, PeftModel, get_peft_model
 from scipy.optimize import linear_sum_assignment
+from torch import nn
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 
 from competition.eval_diarization_stt import (
@@ -316,6 +319,293 @@ def format_step_log(
         f"aWER={agnostic_wer * 100:.1f}% gap={spk_attr_gap * 100:.1f}% "
         f"spd={clips_per_sec:.2f}c/s [g={gen_s:.1f}s p={ppo_s:.1f}s]"
     )
+
+
+def _extract_assistant_text(row_messages) -> str:
+    """Extract assistant transcript text from a dataset row's messages field."""
+    msgs = json.loads(row_messages) if isinstance(row_messages, str) else row_messages
+    if not isinstance(msgs, list):
+        return ""
+    parts: list[str] = []
+    for msg in msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+    return "\n".join(parts)
+
+
+def collect_ple_active_ids(
+    tokenizer,
+    ds,
+    vocab_size: int,
+    ple_vocab_size: int = 2048,
+    pad_id: int | None = None,
+    audio_indices: list[int] | None = None,
+) -> list[int]:
+    """Collect active PLE token IDs: audio pad anchor, speaker/timestamp symbols, and top transcript tokens."""
+    mandatory: set[int] = set()
+
+    def _add_valid(tid) -> None:
+        if isinstance(tid, int) and 0 <= tid < vocab_size:
+            mandatory.add(tid)
+
+    # Audio placeholder PLE anchor (modeling_gemma4.py maps multimodal soft tokens to pad_token_id for PLE lookup).
+    _add_valid(pad_id)
+    _add_valid(getattr(tokenizer, "pad_token_id", None))
+
+    # Speaker tags, timestamp delimiters, newlines, and digits 0..9 + 00..99.
+    symbol_strings: list[str] = [
+        *[f"<spk{i}>" for i in range(1, 9)],
+        *[f" <spk{i}>" for i in range(1, 9)],
+        "[",
+        "]",
+        "-",
+        ".",
+        "\n",
+        *[str(d) for d in range(10)],
+        *[f"{d:02d}" for d in range(100)],
+    ]
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    for sym in symbol_strings:
+        for tid in tokenizer.encode(sym, add_special_tokens=False):
+            _add_valid(int(tid))
+        if hasattr(tokenizer, "convert_tokens_to_ids"):
+            cid = tokenizer.convert_tokens_to_ids(sym)
+            if isinstance(cid, int) and cid != unk_id:
+                _add_valid(cid)
+
+    # Top ple_vocab_size most frequent transcript token IDs from the loaded training dataset.
+    freq: Counter[int] = Counter()
+    if ple_vocab_size > 0 and ds is not None and len(ds) > 0:
+        unique_indices = sorted(set(audio_indices)) if audio_indices is not None else list(range(len(ds)))
+        texts: list[str] = []
+        if hasattr(ds, "column_names") and "messages" in ds.column_names:
+            msg_col = ds["messages"]
+            for idx in unique_indices:
+                txt = _extract_assistant_text(msg_col[idx])
+                if txt:
+                    texts.append(txt)
+        else:
+            for idx in unique_indices:
+                row = ds[idx]
+                txt = _extract_assistant_text(row.get("messages")) if isinstance(row, dict) else ""
+                if not txt and isinstance(row, dict) and "meta" in row:
+                    meta = json.loads(row["meta"]) if isinstance(row["meta"], str) else row["meta"]
+                    segs = meta.get("segments", []) if isinstance(meta, dict) else []
+                    txt = " ".join(str(s.get("text", "")) for s in segs)
+                if txt:
+                    texts.append(txt)
+
+        batch_sz = 512
+        for start in range(0, len(texts), batch_sz):
+            batch_texts = texts[start : start + batch_sz]
+            if callable(tokenizer):
+                id_lists = tokenizer(batch_texts, add_special_tokens=False)["input_ids"]
+            else:
+                id_lists = [tokenizer.encode(t, add_special_tokens=False) for t in batch_texts]
+            for ids in id_lists:
+                for tid in ids:
+                    tid_int = int(tid)
+                    if 0 <= tid_int < vocab_size:
+                        freq[tid_int] += 1
+
+    active: set[int] = set(mandatory)
+    for tid, _cnt in freq.most_common(max(0, int(ple_vocab_size))):
+        active.add(tid)
+    return sorted(active)
+
+
+class MaskedPLEAdapter(nn.Module):
+    """Active-vocab masked low-rank adapter wrapping embed_tokens_per_layer with lossless base merge."""
+
+    def __init__(
+        self,
+        base_emb: nn.Module,
+        active_ids: list[int] | torch.Tensor,
+        r: int,
+        ple_scale: float = 1.0,
+        parent_module: nn.Module | None = None,
+        attr_name: str = "embed_tokens_per_layer",
+    ) -> None:
+        super().__init__()
+        if r <= 0:
+            raise ValueError(f"MaskedPLEAdapter requires r > 0, got {r}")
+        if not hasattr(base_emb, "weight") or base_emb.weight.ndim != 2:
+            raise ValueError("base_emb must expose a 2D weight tensor")
+
+        self.base_emb = base_emb
+        for param in self.base_emb.parameters():
+            param.requires_grad_(False)
+
+        vocab_size, emb_dim = int(base_emb.weight.shape[0]), int(base_emb.weight.shape[1])
+        device = base_emb.weight.device
+
+        raw_ids = active_ids.detach().cpu().tolist() if isinstance(active_ids, torch.Tensor) else list(active_ids)
+        clean_ids = sorted({int(tid) for tid in raw_ids if 0 <= int(tid) < vocab_size})
+        if not clean_ids:
+            raise ValueError(f"MaskedPLEAdapter requires >= 1 valid active token ID in [0, {vocab_size})")
+
+        self.r = int(r)
+        self.ple_scale = float(ple_scale)
+        self._disabled = False
+        self._merged = False
+        self._attr_name = attr_name
+        self._parent_ref: weakref.ref[nn.Module] | None = (
+            weakref.ref(parent_module) if parent_module is not None else None
+        )
+
+        active_t = torch.tensor(clean_ids, dtype=torch.long, device=device)
+        id_to_slot = torch.full((vocab_size,), -1, dtype=torch.long, device=device)
+        id_to_slot[active_t] = torch.arange(len(clean_ids), dtype=torch.long, device=device)
+        self.register_buffer("active_ids", active_t)
+        self.register_buffer("id_to_slot", id_to_slot)
+
+        self.ple_A = nn.Parameter(torch.empty((len(clean_ids), self.r), dtype=torch.float32, device=device))
+        self.ple_B = nn.Parameter(torch.zeros((emb_dim, self.r), dtype=torch.float32, device=device))
+        nn.init.normal_(self.ple_A, mean=0.0, std=0.02)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base_emb.weight
+
+    @property
+    def num_embeddings(self) -> int:
+        return int(self.base_emb.weight.shape[0])
+
+    @property
+    def embedding_dim(self) -> int:
+        return int(self.base_emb.weight.shape[1])
+
+    @property
+    def padding_idx(self) -> int | None:
+        return getattr(self.base_emb, "padding_idx", None)
+
+    @property
+    def embed_scale(self):
+        if hasattr(self.base_emb, "embed_scale"):
+            return self.base_emb.embed_scale
+        raise AttributeError(f"{type(self.base_emb).__name__!r} object has no attribute 'embed_scale'")
+
+    @property
+    def scalar_embed_scale(self):
+        if hasattr(self.base_emb, "scalar_embed_scale"):
+            return self.base_emb.scalar_embed_scale
+        raise AttributeError(f"{type(self.base_emb).__name__!r} object has no attribute 'scalar_embed_scale'")
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return [self.ple_A, self.ple_B]
+
+    @contextlib.contextmanager
+    def disabled(self):
+        """Temporarily bypass the PLE low-rank delta so forward returns exact frozen base_emb output."""
+        prev = self._disabled
+        self._disabled = True
+        try:
+            yield
+        finally:
+            self._disabled = prev
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = self.base_emb(input_ids)
+        if self._disabled or self._merged or input_ids.numel() == 0:
+            return out
+        slots = self.id_to_slot[input_ids.long()]
+        mask = slots >= 0
+        if not input_ids.is_cuda and not mask.any():
+            return out
+        safe_slots = slots.clamp(min=0)
+        mask_f = mask.unsqueeze(-1)
+        a_emb = F.embedding(safe_slots, self.ple_A) * mask_f.to(self.ple_A.dtype)
+        delta = (a_emb @ self.ple_B.T) * self.ple_scale
+        delta = delta * mask_f.to(delta.dtype)
+        return torch.where(mask_f, out + delta.to(out.dtype), out)
+
+    @torch.no_grad()
+    def merge_into_base(
+        self,
+        parent_module: nn.Module | None = None,
+        attr_name: str | None = None,
+    ) -> nn.Module:
+        """Fold (ple_A @ ple_B.T) * ple_scale / embed_scale into base_emb.weight and unwrap back to base_emb."""
+        if not self._merged:
+            embed_scale = float(getattr(self.base_emb, "embed_scale", 1.0))
+            if embed_scale == 0.0:
+                raise ValueError("Cannot merge MaskedPLEAdapter when embed_scale == 0.0")
+            delta = (self.ple_A.detach().float() @ self.ple_B.detach().float().T) * (self.ple_scale / embed_scale)
+            active_idx = self.active_ids.to(self.base_emb.weight.device)
+            base_rows = self.base_emb.weight.data.index_select(0, active_idx).float()
+            updated = (base_rows + delta.to(device=base_rows.device, dtype=torch.float32)).to(
+                self.base_emb.weight.dtype
+            )
+            self.base_emb.weight.data.index_copy_(0, active_idx, updated)
+            self._merged = True
+
+        target_parent = parent_module
+        if target_parent is None and self._parent_ref is not None:
+            target_parent = self._parent_ref()
+        target_attr = attr_name or self._attr_name
+        if target_parent is not None:
+            setattr(target_parent, target_attr, self.base_emb)
+        return self.base_emb
+
+    def checkpoint_state(self) -> dict:
+        return {
+            "active_ids": self.active_ids.detach().cpu().tolist(),
+            "r": self.r,
+            "ple_scale": self.ple_scale,
+            "ple_A": self.ple_A.detach().cpu(),
+            "ple_B": self.ple_B.detach().cpu(),
+        }
+
+    def load_checkpoint_state(self, state: dict) -> None:
+        saved_ids = [int(x) for x in state["active_ids"]]
+        cur_ids = self.active_ids.detach().cpu().tolist()
+        if saved_ids != cur_ids:
+            raise ValueError(f"PLE active_ids mismatch on restore: len {len(saved_ids)} vs {len(cur_ids)}")
+        with torch.no_grad():
+            self.ple_A.copy_(state["ple_A"].to(device=self.ple_A.device, dtype=self.ple_A.dtype))
+            self.ple_B.copy_(state["ple_B"].to(device=self.ple_B.device, dtype=self.ple_B.dtype))
+
+
+def find_ple_embedding_parent(model: nn.Module) -> tuple[nn.Module, str]:
+    """Locate the parent module owning the registered `embed_tokens_per_layer` submodule."""
+    for _name, mod in model.named_modules():
+        sub = mod._modules.get("embed_tokens_per_layer")
+        if sub is not None and (
+            isinstance(sub, (nn.Embedding, MaskedPLEAdapter))
+            or (hasattr(sub, "weight") and isinstance(sub.weight, torch.Tensor) and sub.weight.ndim == 2)
+        ):
+            return mod, "embed_tokens_per_layer"
+    raise RuntimeError("Could not locate registered `embed_tokens_per_layer` submodule on model")
+
+
+def attach_ple_adapter(
+    model: nn.Module,
+    active_ids: list[int] | torch.Tensor,
+    r: int,
+    ple_scale: float = 1.0,
+) -> MaskedPLEAdapter:
+    """Wrap `embed_tokens_per_layer` in-place with a MaskedPLEAdapter and return it."""
+    parent, attr = find_ple_embedding_parent(model)
+    base_emb = getattr(parent, attr)
+    if isinstance(base_emb, MaskedPLEAdapter):
+        raise RuntimeError("embed_tokens_per_layer is already wrapped by MaskedPLEAdapter")
+    adapter = MaskedPLEAdapter(
+        base_emb=base_emb,
+        active_ids=active_ids,
+        r=r,
+        ple_scale=ple_scale,
+        parent_module=parent,
+        attr_name=attr,
+    )
+    setattr(parent, attr, adapter)
+    return adapter
 
 
 def load_base_with_sft_and_rl_lora(
@@ -688,6 +978,8 @@ def main():
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--ple-lora-r", type=int, default=0)
+    parser.add_argument("--ple-vocab-size", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=0.65)
     parser.add_argument("--greedy-anchor", action="store_true", default=True)
     parser.add_argument("--no-greedy-anchor", dest="greedy_anchor", action="store_false")
@@ -767,6 +1059,41 @@ def main():
             args.lora_alpha,
             resume_adapter_dir=resume_ckpt,
         )
+        ple_adapter: MaskedPLEAdapter | None = None
+        if args.ple_lora_r > 0:
+            ple_parent, ple_attr = find_ple_embedding_parent(model)
+            base_ple_emb = getattr(ple_parent, ple_attr)
+            ple_vocab_total = int(base_ple_emb.weight.shape[0])
+            ple_ckpt_path = (resume_ckpt / "ple_adapter.pt") if resume_ckpt is not None else None
+            if ple_ckpt_path is not None and ple_ckpt_path.is_file():
+                ple_state = torch.load(ple_ckpt_path, map_location="cpu", weights_only=False)
+                ple_r = int(ple_state["r"])
+                ple_scale = float(ple_state.get("ple_scale", 1.0))
+                ple_active_ids = [int(x) for x in ple_state["active_ids"]]
+                ple_adapter = attach_ple_adapter(model, active_ids=ple_active_ids, r=ple_r, ple_scale=ple_scale)
+                ple_adapter.load_checkpoint_state(ple_state)
+                sys.stdout.write(
+                    f"HOT_RESUME_PLE_ADAPTER from={ple_ckpt_path} active_vocab={len(ple_active_ids)}/{ple_vocab_total} "
+                    f"r={ple_r}\n"
+                )
+                sys.stdout.flush()
+            else:
+                ple_active_ids = collect_ple_active_ids(
+                    processor.tokenizer,
+                    ds,
+                    vocab_size=ple_vocab_total,
+                    ple_vocab_size=args.ple_vocab_size,
+                    pad_id=pad_id,
+                    audio_indices=audio_indices,
+                )
+                ple_adapter = attach_ple_adapter(model, active_ids=ple_active_ids, r=args.ple_lora_r, ple_scale=1.0)
+                n_ple_params = sum(p.numel() for p in ple_adapter.trainable_parameters())
+                sys.stdout.write(
+                    f"ATTACHED_MASKED_PLE_ADAPTER active_vocab={len(ple_active_ids)}/{ple_vocab_total} "
+                    f"r={args.ple_lora_r} trainable_params={n_ple_params}\n"
+                )
+                sys.stdout.flush()
+
         cur_grad_ckpt = bool(args.grad_ckpt)
         input_grads_enabled = False
         cur_mb = max(1, int(args.micro_batch_size))
@@ -777,13 +1104,27 @@ def main():
         if cur_grad_ckpt and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
             input_grads_enabled = True
-        trainable_params = [p for p in model.parameters() if p.requires_grad]
-        optim = torch.optim.AdamW(
-            trainable_params,
-            lr=args.lr,
-            weight_decay=0.01,
-            fused=torch.cuda.is_available(),
-        )
+        if ple_adapter is not None:
+            ple_params = ple_adapter.trainable_parameters()
+            ple_param_ids = {id(p) for p in ple_params}
+            lora_params = [p for p in model.parameters() if p.requires_grad and id(p) not in ple_param_ids]
+            trainable_params = lora_params + ple_params
+            optim = torch.optim.AdamW(
+                [
+                    {"params": lora_params, "weight_decay": 0.01},
+                    {"params": ple_params, "weight_decay": 0.0},
+                ],
+                lr=args.lr,
+                fused=torch.cuda.is_available(),
+            )
+        else:
+            trainable_params = [p for p in model.parameters() if p.requires_grad]
+            optim = torch.optim.AdamW(
+                trainable_params,
+                lr=args.lr,
+                weight_decay=0.01,
+                fused=torch.cuda.is_available(),
+            )
 
         def lr_lambda(cur_step: int) -> float:
             if cur_step < args.warmup_steps:
@@ -804,8 +1145,17 @@ def main():
 
         if resume_ckpt is not None and (resume_ckpt / "resume_state.pt").is_file():
             st = torch.load(resume_ckpt / "resume_state.pt", map_location="cpu", weights_only=False)
-            optim.load_state_dict(st["optimizer"])
-            scheduler.load_state_dict(st["scheduler"])
+            saved_pgs = len(st["optimizer"].get("param_groups", []))
+            if saved_pgs == len(optim.param_groups):
+                optim.load_state_dict(st["optimizer"])
+                scheduler.load_state_dict(st["scheduler"])
+            else:
+                sys.stdout.write(
+                    f"HOT_RESUME_OPTIM_SKIPPED saved_groups={saved_pgs} cur_groups={len(optim.param_groups)}\n"
+                )
+                sys.stdout.flush()
+                for _ in range(int(st["step"])):
+                    scheduler.step()
             start_step = int(st["step"]) + 1
             cursor = int(st["cursor"])
             best_rolling_rew = float(st.get("best_rolling_rew", -1e9))
@@ -1024,7 +1374,10 @@ def main():
                         sub_inputs = _slice_range(full_cpu, start, end, active_b, to_cuda=True)
                         sub_comp = comp_ids_active[start:end].to("cuda", non_blocking=True)
                         with torch.inference_mode():
-                            with model.disable_adapter():
+                            ple_disable_ctx = (
+                                ple_adapter.disabled() if ple_adapter is not None else contextlib.nullcontext()
+                            )
+                            with model.disable_adapter(), ple_disable_ctx:
                                 ref_lps_cpu.append(
                                     per_token_logprobs(
                                         model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
@@ -1231,6 +1584,8 @@ def main():
                     best_rolling_rew = rolling_rew
                     best_dir = args.out_dir / "best_adapter"
                     model.save_pretrained(best_dir)
+                    if ple_adapter is not None:
+                        torch.save(ple_adapter.checkpoint_state(), best_dir / "ple_adapter.pt")
                     (best_dir / "best_meta.json").write_text(
                         json.dumps({"step": step, "rolling_rew_10": round(best_rolling_rew, 4)}, indent=2),
                         encoding="utf-8",
@@ -1239,6 +1594,8 @@ def main():
             if step % args.save_every == 0 or step == args.steps:
                 ckpt = args.out_dir / f"step-{step}"
                 model.save_pretrained(ckpt)
+                if ple_adapter is not None:
+                    torch.save(ple_adapter.checkpoint_state(), ckpt / "ple_adapter.pt")
                 torch.save(
                     {
                         "step": step,
@@ -1275,6 +1632,10 @@ def main():
                     torch.cuda.empty_cache()
 
         merged_dir = args.out_dir / "merged_final"
+        if ple_adapter is not None:
+            ple_adapter.merge_into_base()
+            sys.stdout.write(f"MERGED_MASKED_PLE_ADAPTER active_vocab={int(ple_adapter.active_ids.numel())}\n")
+            sys.stdout.flush()
         merged = model.merge_and_unload()
         merged.save_pretrained(merged_dir)
         processor.save_pretrained(merged_dir)
