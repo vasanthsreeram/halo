@@ -653,7 +653,7 @@ def main():
         # Precompute reference & old-policy logprobs ONCE in fast inference_mode (enables multi-epoch clipped PPO!)
         ref_lps_cpu = []
         old_lps_cpu = []
-        ref_mb = min(total_b, max(mb * 2, 8))
+        ref_mb = min(total_b, 4)
         model.eval()
         for start in range(0, total_b, ref_mb):
             end = min(total_b, start + ref_mb)
@@ -721,7 +721,9 @@ def main():
         cur_lr = float(scheduler.get_last_lr()[0])
 
         del full_cpu, prompt_cpu, uniq_prompt_cpu, full_ids_cpu, full_attn_cpu, comp_ids_cpu, comp_mask_cpu, ref_lp_all_cpu, old_lp_all_cpu
+        torch.cuda.empty_cache()
 
+        peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
         rec = {
             "step": step,
             "clips_seen": step * c_cnt,
@@ -738,12 +740,13 @@ def main():
             "max_burst": round(float(np.mean([s["max_burst"] for s in stats_list])), 2),
             "kl": round(total_kl_val, 5),
             "loss": round(total_loss_val, 4),
+            "peak_vram_gb": round(peak_gb, 2),
             "elapsed_sec": round(time.time() - t0, 1),
         }
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
 
-        if step % 5 == 0 or step == 1 or step == start_step:
+        if step % 5 == 0 or step <= 3 or step == start_step:
             g_str = (
                 f" gWER={np.mean(hist_g_wer[-5:])*100:.1f}% gDER={np.mean(hist_g_der[-5:])*100:.1f}%"
                 if hist_g_wer
@@ -753,7 +756,7 @@ def main():
                 f"[step {step}/{args.steps} ({step*c_cnt} clips)] rew={np.mean(hist_rew[-5:]):.3f} "
                 f"cpWER={np.mean(hist_wer[-5:])*100:.1f}% DER={np.mean(hist_der[-5:])*100:.1f}%{g_str} "
                 f"cnt={np.mean(hist_cnt[-5:])*100:.1f}% burst={np.mean(hist_burst[-5:]):.1f} "
-                f"kl={rec['kl']:.4f} lr={cur_lr:.2e} ({rec['elapsed_sec']}s)\n"
+                f"kl={rec['kl']:.4f} lr={cur_lr:.2e} vram={peak_gb:.1f}GB ({rec['elapsed_sec']}s)\n"
             )
             sys.stdout.flush()
 
