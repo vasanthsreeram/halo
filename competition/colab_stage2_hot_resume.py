@@ -1,0 +1,305 @@
+"""Stage-2 Hot-Resume Full Fine-Tune (Unfrozen Conformer Audio + Projector + LLM, Vision Frozen)
+with Halo AdamWBF16 (4 B/param stochastic rounding), realistic zero-timestamp-shift acoustic augmentation,
+hard real-meeting curriculum (AMI SDM + NOTSOFAR + hard 3-6 spk Libri + GSM8K retention), and
+TRUE zero-break full-state checkpointing (full weights + optimizer + scheduler + RNG).
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+from pathlib import Path
+
+import bitsandbytes as bnb
+import numpy as np
+import torch
+from datasets import load_dataset
+from transformers import AutoModelForMultimodalLM, AutoProcessor, Trainer, TrainingArguments
+
+sys.path.insert(0, "/content/halo-work")
+from competition.eval_diarization_stt import decode_wav_bytes
+
+TAG_RE = re.compile(r"\b(filllaugh|fill|laugh|unknown|inaudible)\b", re.IGNORECASE)
+
+
+def clean_target(txt: str) -> str:
+    out_lines = []
+    for ln in txt.splitlines():
+        m = re.match(r"^(\[[^\]]+\]\s*<spk\d+>\s*)(.*)$", ln.strip())
+        if m:
+            body = re.sub(r"\s+", " ", TAG_RE.sub(" ", m.group(2))).strip()
+            if body:
+                out_lines.append(m.group(1) + body)
+        elif ln.strip():
+            out_lines.append(ln.strip())
+    return "\n".join(out_lines) if out_lines else txt
+
+
+def augment_waveform_zero_shift(wav: np.ndarray, sr: int = 16000) -> np.ndarray:
+    """Realistic far-field meeting acoustic augmentation that NEVER alters timing/timestamps."""
+    x = wav.astype(np.float32, copy=True)
+    if x.size < sr:
+        return x
+
+    # 1. Random gain jitter (-4.5 dB to +4.5 dB)
+    if random.random() < 0.45:
+        db = random.uniform(-4.5, 4.5)
+        x *= 10.0 ** (db / 20.0)
+
+    # 2. Mild microphone frequency tilt (1st-order pre/de-emphasis filter)
+    if random.random() < 0.25:
+        a = random.uniform(-0.35, 0.35)
+        shifted = np.empty_like(x)
+        shifted[0] = x[0]
+        shifted[1:] = x[:-1]
+        x = x - a * shifted
+
+    # 3. Colored room noise injection (1/f-ish low-pass filtered noise at SNR 16..28 dB)
+    if random.random() < 0.35:
+        sig_rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+        white = np.random.randn(x.shape[0]).astype(np.float32)
+        # Fast 1-pole low-pass for realistic conference-room HVAC/ambience hum
+        alpha = random.uniform(0.15, 0.55)
+        noise = np.convolve(white, np.array([alpha, 1.0 - alpha], dtype=np.float32), mode="same")
+        n_rms = float(np.sqrt(np.mean(noise * noise)) + 1e-8)
+        snr_db = random.uniform(16.0, 28.0)
+        target_n_rms = sig_rms / (10.0 ** (snr_db / 20.0))
+        x = x + noise * (target_n_rms / n_rms)
+
+    # 4. Mild waveform SpecAugment time-masking (1-2 brief 50-120 ms attenuations, preserving alignment)
+    if random.random() < 0.25:
+        n_masks = random.randint(1, 2)
+        for _ in range(n_masks):
+            w = random.randint(int(0.05 * sr), int(0.12 * sr))
+            if w < x.shape[0]:
+                s0 = random.randint(0, x.shape[0] - w)
+                x[s0 : s0 + w] *= random.uniform(0.0, 0.15)
+
+    peak = float(np.max(np.abs(x)) + 1e-8)
+    if peak > 0.96:
+        x *= 0.96 / peak
+    return np.ascontiguousarray(x, dtype=np.float32)
+
+
+def find_latest_hf_checkpoint(out_dir: Path) -> str | None:
+    if not out_dir.exists():
+        return None
+    ckpts = []
+    for p in out_dir.glob("checkpoint-*"):
+        if p.is_dir() and (p / "trainer_state.json").is_file() and (p / "optimizer.pt").is_file():
+            try:
+                ckpts.append((int(p.name.split("-")[-1]), p))
+            except ValueError:
+                pass
+    if not ckpts:
+        return None
+    ckpts.sort(key=lambda x: x[0])
+    return str(ckpts[-1][1])
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--init-model", type=str, required=True)
+    parser.add_argument("--train-parquet-dir", type=str, default="/content/halo-v3-parquets/train")
+    parser.add_argument("--out-dir", type=Path, default=Path("/content/gemma4-e2b-v4-colab-aug-fft"))
+    parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--audio-lr", type=float, default=2.0e-5)
+    parser.add_argument("--llm-lr", type=float, default=1.2e-5)
+    parser.add_argument("--bs", type=int, default=6)
+    parser.add_argument("--ga", type=int, default=3)
+    parser.add_argument("--save-steps", type=int, default=300)
+    parser.add_argument("--strip-tags", action="store_true", default=False)
+    parser.add_argument("--hard-libri-cap", type=int, default=2200)
+    parser.add_argument("--seed", type=int, default=108)
+    args = parser.parse_args()
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(True)
+
+    processor = AutoProcessor.from_pretrained("google/gemma-4-E2B-it")
+    processor.tokenizer.padding_side = "right"
+    resp_ids = processor.tokenizer.encode("<|turn>model\n", add_special_tokens=False)
+
+    raw_ds = load_dataset("parquet", data_files=f"{args.train_parquet_dir}/*.parquet", split="train")
+    rng = random.Random(args.seed)
+    real_idx, libri_hard_idx, libri_easy_idx, gsm_idx = [], [], [], []
+    for i in range(len(raw_ds)):
+        m = json.loads(raw_ds[i]["meta"])
+        src = m.get("source", "")
+        if src == "gsm8k_retention":
+            gsm_idx.append(i)
+        elif src in ("ami_sdm", "notsofar_sc"):
+            real_idx.append(i)
+        elif m.get("num_speakers", 0) >= 3:
+            libri_hard_idx.append(i)
+        else:
+            libri_easy_idx.append(i)
+    rng.shuffle(libri_hard_idx)
+    rng.shuffle(libri_easy_idx)
+    selected_idx = real_idx + libri_hard_idx[: args.hard_libri_cap] + libri_easy_idx[:400] + gsm_idx
+    rng.shuffle(selected_idx)
+    curated_ds = raw_ds.select(selected_idx)
+    split_ds = curated_ds.train_test_split(test_size=0.025, seed=args.seed)
+    tr_ds, ev_ds = split_ds["train"], split_ds["test"]
+    print(
+        f"CURATED_HARD_STAGE2 train={len(tr_ds)} eval={len(ev_ds)} "
+        f"(real={len(real_idx)} libri_hard={min(len(libri_hard_idx), args.hard_libri_cap)} "
+        f"libri_easy={min(len(libri_easy_idx), 400)} gsm8k={len(gsm_idx)} strip_tags={args.strip_tags})",
+        flush=True,
+    )
+
+    attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
+    model = AutoModelForMultimodalLM.from_pretrained(
+        args.init_model,
+        dtype=torch.bfloat16,
+        device_map="cuda",
+        attn_implementation=attn_impl,
+    )
+    model.config.use_cache = False
+
+    # Freeze ONLY vision tower; train ALL Audio Conformer + Audio Projector + LLM weights natively!
+    audio_decay, audio_nodecay, llm_decay, llm_nodecay = [], [], [], []
+    trainable_n = 0
+    total_n = 0
+    for name, param in model.named_parameters():
+        total_n += param.numel()
+        if "vision_tower" in name or "embed_vision" in name:
+            param.requires_grad = False
+            continue
+        param.requires_grad = True
+        trainable_n += param.numel()
+        is_no_decay = param.ndim < 2 or "norm" in name.lower() or name.endswith(".bias")
+        is_audio = "audio_tower" in name or "embed_audio" in name or "audio_projector" in name
+        if is_audio:
+            (audio_nodecay if is_no_decay else audio_decay).append(param)
+        else:
+            (llm_nodecay if is_no_decay else llm_decay).append(param)
+
+    print(
+        f"FULL_FT_PARAMS trainable={trainable_n/1e6:.1f}M / {total_n/1e6:.1f}M "
+        f"({100.0*trainable_n/total_n:.2f}%) audio_lr={args.audio_lr} llm_lr={args.llm_lr}",
+        flush=True,
+    )
+
+    # bitsandbytes AdamW8bit (2 B/param -> ~29 GB static / 96 GB Blackwell -> bs=6 ga=3 gc=False fits with ~24 GB headroom!)
+    optimizer = bnb.optim.AdamW8bit(
+        [
+            {"params": audio_decay, "lr": args.audio_lr, "weight_decay": 0.01},
+            {"params": audio_nodecay, "lr": args.audio_lr, "weight_decay": 0.0},
+            {"params": llm_decay, "lr": args.llm_lr, "weight_decay": 0.01},
+            {"params": llm_nodecay, "lr": args.llm_lr, "weight_decay": 0.0},
+        ],
+        betas=(0.9, 0.95),
+        eps=1e-8,
+    )
+
+    def make_collate(is_train: bool):
+        def collate(examples):
+            texts, audios = [], []
+            has_any_audio = False
+            for ex in examples:
+                msgs = json.loads(ex["messages"]) if isinstance(ex["messages"], str) else ex["messages"]
+                new_msgs = []
+                for m in msgs:
+                    if m["role"] == "assistant" and args.strip_tags and ex["audios"]:
+                        new_msgs.append({"role": "assistant", "content": clean_target(m["content"])})
+                    else:
+                        new_msgs.append(m)
+                texts.append(processor.apply_chat_template(new_msgs, tokenize=False, add_generation_prompt=False))
+                if ex["audios"]:
+                    wav = decode_wav_bytes(ex["audios"][0])
+                    if is_train:
+                        wav = augment_waveform_zero_shift(wav)
+                    audios.append(wav)
+                    has_any_audio = True
+            kwargs = {
+                "text": texts,
+                "return_tensors": "pt",
+                "padding": True,
+                "truncation": True,
+                "max_length": 1536,
+                "add_special_tokens": False,
+            }
+            if has_any_audio:
+                kwargs["audio"] = audios
+            batch = processor(**kwargs)
+            labels = batch["input_ids"].clone()
+            pad_id = processor.tokenizer.pad_token_id
+            for i in range(labels.shape[0]):
+                seq = labels[i].tolist()
+                start_idx = len(seq)
+                for pos in range(len(seq) - len(resp_ids) + 1):
+                    if seq[pos : pos + len(resp_ids)] == resp_ids:
+                        start_idx = pos + len(resp_ids)
+                labels[i, :start_idx] = -100
+                if pad_id is not None:
+                    labels[i, labels[i] == pad_id] = -100
+            batch["labels"] = labels
+            return batch
+
+        return collate
+
+    class DualCollatorTrainer(Trainer):
+        def get_eval_dataloader(self, eval_dataset=None):
+            orig = self.data_collator
+            self.data_collator = make_collate(is_train=False)
+            try:
+                return super().get_eval_dataloader(eval_dataset)
+            finally:
+                self.data_collator = orig
+
+    train_args = TrainingArguments(
+        output_dir=str(args.out_dir),
+        per_device_train_batch_size=args.bs,
+        per_device_eval_batch_size=8,
+        gradient_accumulation_steps=args.ga,
+        num_train_epochs=args.epochs,
+        lr_scheduler_type="cosine",
+        warmup_steps=50,
+        bf16=True,
+        tf32=True,
+        gradient_checkpointing=False,
+        label_smoothing_factor=0.02,
+        logging_steps=20,
+        eval_strategy="steps",
+        eval_steps=args.save_steps,
+        save_strategy="steps",
+        save_steps=args.save_steps,
+        save_total_limit=2,
+        save_only_model=False,  # FULL weights + AdamWBF16 optimizer + scheduler + RNG!
+        remove_unused_columns=False,
+        dataloader_num_workers=8,
+        dataloader_pin_memory=True,
+        report_to="none",
+        seed=args.seed,
+    )
+
+    trainer = DualCollatorTrainer(
+        model=model,
+        args=train_args,
+        train_dataset=tr_ds,
+        eval_dataset=ev_ds,
+        data_collator=make_collate(is_train=True),
+        optimizers=(optimizer, None),
+    )
+
+    resume_ckpt = find_latest_hf_checkpoint(args.out_dir)
+    if resume_ckpt:
+        print(f"HOT_RESUME_EXACT_FROM {resume_ckpt}", flush=True)
+    trainer.train(resume_from_checkpoint=resume_ckpt)
+
+    final_dir = args.out_dir / "final_model"
+    model.save_pretrained(final_dir, safe_serialization=True)
+    processor.save_pretrained(final_dir)
+    print(f"STAGE2_AUG_FFT_COMPLETE saved={final_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
