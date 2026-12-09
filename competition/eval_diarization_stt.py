@@ -245,6 +245,9 @@ def evaluate_model_once(model, processor, dataset, max_samples: int, batch_size:
                 bucket["n"] += 1.0
             if len(sample_previews) < 4:
                 sample_previews.append({"source": src, "meta_spk": meta["num_speakers"], "pred": pred_text[:300]})
+        if end == total or (end // max(1, batch_size)) % 5 == 0:
+            sys.stdout.write(f"[eval seed={seed}] {end}/{total}\n")
+            sys.stdout.flush()
 
     def finalize(b: dict[str, float]) -> dict:
         cp_wer = b["cp_edits"] / max(1.0, b["ref_words"])
@@ -341,7 +344,7 @@ def main():
     parser.add_argument("--trained-model", type=str, default=None)
     parser.add_argument("--base-model", type=str, default="google/gemma-4-E2B-it")
     parser.add_argument("--eval-dataset", type=str, required=True)
-    parser.add_argument("--split", type=str, default="train")
+    parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--seeds", type=str, default="42,43,44")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-samples", type=int, default=0)
