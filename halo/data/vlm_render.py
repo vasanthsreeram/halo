@@ -5,12 +5,17 @@ import base64
 import dataclasses
 import io
 import json
+import math
+import wave
 from typing import Any, NamedTuple, get_type_hints
 
+import numpy as np
 from datasets import Features, Sequence, Value
 from datasets import Image as ImageFeature
 from datasets.utils.file_utils import is_local_path, xopen
 from PIL import ExifTags, Image
+from scipy.io import wavfile
+from scipy.signal import resample_poly
 
 from halo.data.chat_render import (
     has_open_final_assistant_turn,
@@ -19,12 +24,19 @@ from halo.data.chat_render import (
     supports_string_content,
 )
 from halo.data.conversation import (
+    AUDIO_PART_PAYLOAD_KEY,
+    AUDIO_PART_SOURCE_KEYS,
+    AUDIO_PART_TYPE,
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_SOURCE_KEYS,
     IMAGE_PART_TYPE,
     fold_system_into_conversation,
+    reject_audio_content,
     reject_unsupported_media_parts,
 )
+
+# Canonical mono PCM sample rate handed to audio-capable processors (Gemma 4 E2B/E4B).
+AUDIO_TARGET_SAMPLE_RATE = 16000
 
 # The per-image patch grid a processor emits beside ``pixel_values``: Qwen's (temporal, height, width), Nemotron's
 # (height, width).
@@ -153,18 +165,20 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
     )
 
 
-def run_vlm_processor(processor, texts, row_images, **overrides):
-    """``add_special_tokens=False``, as the render carries them. ``row_images`` holds one image list per text: Gemma
-    3/4 read a flat list as one text's images and refuse a batch. A ``StopIteration`` (placeholder vs image count
-    mismatch) re-raises as ``ValueError``, since one leaked from a collator ends the dataloader silently."""
+def run_vlm_processor(processor, texts, row_images, *, row_audios=None, **overrides):
+    """``add_special_tokens=False``, as the render carries them. ``row_images`` holds one image list per text;
+    ``row_audios`` holds one waveform list per text, flattened for audio processors. A ``StopIteration`` (placeholder
+    vs media count mismatch) re-raises as ``ValueError``."""
     kwargs = {"text": texts, "return_tensors": "pt", "add_special_tokens": False, **overrides}
     if any(row_images):
         kwargs["images"] = [list(images) for images in row_images]
+    if row_audios is not None and any(row_audios):
+        kwargs["audio"] = [waveform for audios in row_audios for waveform in audios]
     try:
         return processor(**kwargs)
     except StopIteration as exc:
         raise ValueError(
-            "Processor raised StopIteration — the text's image placeholder count does not match the provided images."
+            "Processor raised StopIteration — the text's media placeholder count does not match the provided inputs."
         ) from exc
 
 
@@ -282,21 +296,122 @@ def decode_image_part(part: dict[str, Any]) -> ConversationImage:
     )
 
 
+def _to_mono_float32(samples: np.ndarray, sample_rate: int, target_sr: int = AUDIO_TARGET_SAMPLE_RATE) -> np.ndarray:
+    arr = np.asarray(samples)
+    if arr.dtype.kind in ("i", "u"):
+        if arr.dtype == np.uint8:
+            arr = (arr.astype(np.float32) - 128.0) / 128.0
+        else:
+            arr = arr.astype(np.float32) / float(np.iinfo(arr.dtype).max)
+    else:
+        arr = arr.astype(np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=-1)
+    if sample_rate != target_sr and arr.size > 0:
+        gcd = math.gcd(int(sample_rate), int(target_sr))
+        arr = resample_poly(arr, int(target_sr) // gcd, int(sample_rate) // gcd).astype(np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def _encode_pcm16_wav_bytes(waveform: np.ndarray, sample_rate: int = AUDIO_TARGET_SAMPLE_RATE) -> bytes:
+    pcm = np.clip(waveform * 32767.0, -32768.0, 32767.0).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(pcm.tobytes())
+    return buffer.getvalue()
+
+
+def decode_wav_bytes(wav_bytes: bytes, target_sr: int = AUDIO_TARGET_SAMPLE_RATE) -> np.ndarray:
+    """Decode WAV bytes to a 1D float32 mono waveform at ``target_sr`` using stdlib ``wave`` and ``scipy``."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+            channels = handle.getnchannels()
+            sampwidth = handle.getsampwidth()
+            sample_rate = handle.getframerate()
+            frames = handle.readframes(handle.getnframes())
+        if sampwidth == 2:
+            raw = np.frombuffer(frames, dtype="<i2")
+            if channels > 1:
+                raw = raw.reshape(-1, channels)
+            return _to_mono_float32(raw, sample_rate, target_sr)
+    except wave.Error:
+        pass
+    sample_rate, raw = wavfile.read(io.BytesIO(wav_bytes))
+    return _to_mono_float32(raw, int(sample_rate), target_sr)
+
+
+def decode_audio(audio_data: Any, target_sr: int = AUDIO_TARGET_SAMPLE_RATE) -> bytes:
+    """Normalize an audio payload (WAV bytes, path, base64/data URI, ``{"bytes", "path"}`` or ``{"array",
+    "sampling_rate"}``) to canonical 16 kHz mono PCM16 WAV bytes."""
+    if isinstance(audio_data, bytes):
+        return _encode_pcm16_wav_bytes(decode_wav_bytes(audio_data, target_sr), target_sr)
+    if isinstance(audio_data, np.ndarray):
+        return _encode_pcm16_wav_bytes(_to_mono_float32(audio_data, target_sr, target_sr), target_sr)
+    if isinstance(audio_data, str):
+        if audio_data.startswith("data:audio"):
+            return decode_audio(base64.b64decode(audio_data.split(",", 1)[1]), target_sr)
+        with open(audio_data, "rb") as handle:
+            return decode_audio(handle.read(), target_sr)
+    if isinstance(audio_data, dict):
+        if audio_data.get("array") is not None:
+            sr = int(audio_data.get("sampling_rate") or target_sr)
+            return _encode_pcm16_wav_bytes(_to_mono_float32(audio_data["array"], sr, target_sr), target_sr)
+        if audio_data.get("bytes") is not None:
+            return decode_audio(audio_data["bytes"], target_sr)
+        path = audio_data.get("path")
+        if path is not None:
+            if is_local_path(path):
+                return decode_audio(path, target_sr)
+            with xopen(path, "rb") as handle:
+                return decode_audio(handle.read(), target_sr)
+        raise ValueError(
+            f"An audio dict needs 'array', 'bytes' or 'path', and this one sets none (keys: {sorted(audio_data)})."
+        )
+    raise ValueError(f"Unsupported audio format: {type(audio_data)}")
+
+
+def _decode_audio_source(key: str, source: str) -> bytes:
+    if key == "base64":
+        return decode_audio(source if source.startswith("data:audio") else base64.b64decode(source))
+    if key == "url" and source.startswith(("http://", "https://")):
+        raise ValueError(
+            f"An audio part points at the remote URL {source!r} in 'url', which the map does not download. Download "
+            f"the audio and point 'path' at it, or embed WAV bytes in '{AUDIO_PART_PAYLOAD_KEY}' or 'base64'."
+        )
+    return decode_audio(source.removeprefix("file://"))
+
+
+def decode_audio_part(part: dict[str, Any]) -> bytes:
+    """Decode one ``{"type": "audio", ...}`` part into canonical 16 kHz mono PCM16 WAV bytes."""
+    if part.get(AUDIO_PART_PAYLOAD_KEY) is not None:
+        return decode_audio(part[AUDIO_PART_PAYLOAD_KEY])
+    for key in AUDIO_PART_SOURCE_KEYS:
+        if part.get(key) is not None:
+            return _decode_audio_source(key, part[key])
+    raise ValueError(
+        f"An audio part carries no source ('{AUDIO_PART_PAYLOAD_KEY}' or one of {list(AUDIO_PART_SOURCE_KEYS)}) and "
+        f"no audios column filled it, so its placeholder would train with no audio."
+    )
+
+
 def resolve_image_token_ids(tokenizer, processor=None) -> set:
-    """Image/video placeholder token ids to mask out of labels, unioned over every source: a missed one
+    """Image/video/audio placeholder token ids to mask out of labels, unioned over every source: a missed one
     raises nothing, its tokens just train as text. A processor that looks up a token its tokenizer lacks holds the
     unknown token's id, which no placeholder is."""
     image_token_ids = set()
     unknown_token_id = getattr(tokenizer, "unk_token_id", None)
 
     for obj in (processor, getattr(processor, "tokenizer", None), tokenizer):
-        for attr in ("image_token_id", "video_token_id"):
+        for attr in ("image_token_id", "video_token_id", "audio_token_id"):
             token_id = getattr(obj, attr, None)
             if token_id is not None and token_id != unknown_token_id:
                 image_token_ids.add(token_id)
 
     vocab = tokenizer.get_vocab()
-    common_image_tokens = [
+    common_media_tokens = [
         "<image>",
         "<img>",
         "</img>",
@@ -306,15 +421,21 @@ def resolve_image_token_ids(tokenizer, processor=None) -> set:
         "<|vision_start|>",
         "<|vision_end|>",
         "<image_soft_token>",
+        "<|audio>",
+        "<|audio|>",
+        "<audio|>",
+        "<|audio_pad|>",
+        "<audio_soft_token>",
     ]
-    for token in common_image_tokens:
+    for token in common_media_tokens:
         if token in vocab:
             image_token_ids.add(vocab[token])
 
     for obj in (processor, tokenizer):
-        token = getattr(obj, "image_token", None)
-        if isinstance(token, str) and token in vocab:
-            image_token_ids.add(vocab[token])
+        for attr in ("image_token", "audio_token", "boa_token", "eoa_token"):
+            token = getattr(obj, attr, None)
+            if isinstance(token, str) and token in vocab:
+                image_token_ids.add(vocab[token])
 
     return image_token_ids
 
@@ -334,22 +455,21 @@ def _encode_message_fields(message: dict[str, Any]) -> dict[str, str]:
         ) from exc
 
 
-def extract_conversation_images(
+def extract_conversation_media(
     conversation: list[dict[str, Any]],
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
-    """The conversation with each image replaced by a bare placeholder, and its images, each decoded here so a broken one
-    raises in the map. Each message keeps its content as given and every key it carries, those beside its role and
-    content under :data:`MESSAGE_FIELDS_KEY`."""
+) -> tuple[list[dict[str, Any]], list[ConversationImage], list[bytes]]:
+    """The conversation with each image and audio part replaced by a bare placeholder, plus decoded images and
+    canonical 16 kHz mono PCM16 WAV bytes."""
     reject_unsupported_media_parts(conversation, "This row")
-    # Without a system role the prompt is folded into the first turn, not emitted as one the template drops.
     conversation = fold_system_into_conversation(
         conversation, system_prompt, model_supports_system_role, demote_existing_system=False
     )
 
     history = []
     images = []
+    audios = []
 
     for msg in conversation:
         role = msg["role"]
@@ -357,23 +477,38 @@ def extract_conversation_images(
         fields = _encode_message_fields(msg)
 
         if content is None or isinstance(content, str):
-            # As the text path hands it over: a template may write a string apart from the same text as a part
-            # (Ministral 3's tool reply, Gemma 4's system turn).
             history.append({"role": role, "content": content, **fields})
         elif isinstance(content, list):
             new_content = []
             for item in content:
                 if item.get("type") == IMAGE_PART_TYPE:
                     images.append(decode_image_part(item))
-                    new_content.append({"type": IMAGE_PART_TYPE})  # processor expects this placeholder
+                    new_content.append({"type": IMAGE_PART_TYPE})
+                elif item.get("type") == AUDIO_PART_TYPE:
+                    audios.append(decode_audio_part(item))
+                    new_content.append({"type": AUDIO_PART_TYPE})
                 else:
-                    # Arrow pads a text part with a null image key, which templates test for (Qwen-VL).
                     new_content.append({key: value for key, value in item.items() if value is not None})
 
             history.append({"role": role, "content": new_content, **fields})
         else:
             raise ValueError(f"Unsupported message content type {type(content).__name__} for role '{role}'")
 
+    return history, images, audios
+
+
+def extract_conversation_images(
+    conversation: list[dict[str, Any]],
+    system_prompt: str | None = None,
+    model_supports_system_role: bool = True,
+) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
+    """Image-only extractor: refuses audio parts so image-only paths never drop audio silently."""
+    reject_audio_content(conversation, "This row")
+    history, images, _audios = extract_conversation_media(
+        conversation,
+        system_prompt=system_prompt,
+        model_supports_system_role=model_supports_system_role,
+    )
     return history, images
 
 

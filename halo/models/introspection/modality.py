@@ -22,13 +22,16 @@ _VLM_NAME_HINTS = (
 
 def config_declares_multimodality(config) -> bool:
     """Off a config class or instance: an ``AutoModelForImageTextToText`` entry that is not a plain ``*ForCausalLM``
-    (text backbones registered there as an upstream quirk, mistral4), or a declared vision tower, in the class's
-    ``sub_configs`` or a live ``vision_config`` a remote-code config built in ``__init__``."""
+    (text backbones registered there as an upstream quirk, mistral4), or a declared vision/audio tower."""
     itt_class = MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES.get(getattr(config, "model_type", None), "")
     if itt_class and not itt_class.endswith("ForCausalLM"):
         return True
-    return "vision_config" in (getattr(config, "sub_configs", None) or {}) or (
-        getattr(config, "vision_config", None) is not None
+    sub_configs = getattr(config, "sub_configs", None) or {}
+    return (
+        "vision_config" in sub_configs
+        or getattr(config, "vision_config", None) is not None
+        or "audio_config" in sub_configs
+        or getattr(config, "audio_config", None) is not None
     )
 
 

@@ -18,6 +18,7 @@ from halo.data.turn_markers import TEXT_PROBE_CONVERSATIONS, reject_missing_resp
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
+    decode_wav_bytes,
     reject_over_length_vlm_batch,
     render_vlm_text,
     render_vlm_training_text,
@@ -113,7 +114,11 @@ class VLMDataCollator:
             )
         texts = [self._render(history_of(example), example) for example in examples]
         row_images = [example.get("images") or () for example in examples]
-        batch = run_vlm_processor(self.processor, texts, row_images, padding=True)
+        row_audios = [
+            [decode_wav_bytes(raw) if isinstance(raw, bytes) else raw for raw in (example.get("audios") or ())]
+            for example in examples
+        ]
+        batch = run_vlm_processor(self.processor, texts, row_images, row_audios=row_audios, padding=True)
         reject_over_length_vlm_batch(batch, self.max_length, subject)
         return batch
 

@@ -9,8 +9,11 @@ from datasets.features import Json
 
 from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.conversation import (
+    AUDIO_PART_PAYLOAD_KEY,
+    AUDIO_PART_TYPE,
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
+    is_audio_placeholder,
     is_image_placeholder,
     resolve_json_value,
     resolve_row_reasoning_effort,
@@ -20,12 +23,13 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.turn_markers import reject_missing_response_marker
-from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
+from halo.data.vlm_detection import VLM_RAW_AUDIO_COLUMNS, VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
     ConversationImage,
     encode_conversation_images,
     extract_conversation_images,
+    extract_conversation_media,
     render_vlm_training_text,
     vlm_row_template_kwargs,
 )
@@ -36,15 +40,57 @@ from halo.runtime.consensus import agree_probe_across_ranks
 _MeasuredHistory = Callable[[list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]]
 
 
-def normalize_vlm_conversation(conversation: list[dict[str, Any]], images: Any = None) -> list[dict[str, Any]]:
+def _attach_media_column(
+    messages: list[dict[str, Any]],
+    media: Any,
+    *,
+    part_type: str,
+    payload_key: str,
+    is_placeholder: Callable[[dict], bool],
+    column_label: str,
+) -> None:
+    if media is None:
+        return
+    media_list = media if isinstance(media, (list, tuple)) else [media]
+    if not media_list:
+        return
+
+    placeholders = [
+        part
+        for message in messages
+        if isinstance(message["content"], list)
+        for part in message["content"]
+        if is_placeholder(part)
+    ]
+    if placeholders:
+        if len(placeholders) != len(media_list):
+            raise ValueError(
+                f"Conversation carries {len(placeholders)} {part_type} placeholders but the {column_label} column "
+                f"holds {len(media_list)} {column_label} — counts must match to pair them by order."
+            )
+        for part, item in zip(placeholders, media_list, strict=True):
+            part[payload_key] = item
+        return
+
+    first_user = next((m for m in messages if m["role"] == "user"), None)
+    if first_user is None:
+        raise ValueError(f"{column_label} provided but the conversation has no user turn to attach {column_label} to")
+    media_parts = [{"type": part_type, payload_key: item} for item in media_list]
+    content = first_user["content"]
+    text_parts = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+    first_user["content"] = media_parts + text_parts
+
+
+def normalize_vlm_conversation(
+    conversation: list[dict[str, Any]], images: Any = None, audios: Any = None
+) -> list[dict[str, Any]]:
     """A hub conversation's messages, every key a message carries kept, also from HuggingFaceM4's ``{"user",
-    "assistant"}`` pairs (FineVision, the_cauldron, Docmatix); top-level ``images`` fill placeholders, else lead the
-    first user text."""
+    "assistant"}`` pairs; top-level ``images`` and ``audios`` fill placeholders, else lead the first user text."""
     messages: list[dict[str, Any]] = []
     for turn in conversation:
         if "role" in turn:
             content = turn.get("content")
-            if isinstance(content, list):  # copy part dicts so image fill-in never mutates the source row
+            if isinstance(content, list):
                 content = [dict(part) for part in content]
             messages.append({**turn, "content": content})
         elif "user" in turn:
@@ -54,37 +100,22 @@ def normalize_vlm_conversation(conversation: list[dict[str, Any]], images: Any =
         else:
             raise ValueError(f"Unrecognized conversation turn shape: {sorted(turn)}")
 
-    if images is None:
-        return messages
-    image_list = images if isinstance(images, (list, tuple)) else [images]
-    if not image_list:
-        return messages
-
-    # Placeholders pair with the images column by order (TRL): fill in place, never inject on top.
-    placeholders = [
-        part
-        for message in messages
-        if isinstance(message["content"], list)
-        for part in message["content"]
-        if is_image_placeholder(part)
-    ]
-    if placeholders:
-        if len(placeholders) != len(image_list):
-            raise ValueError(
-                f"Conversation carries {len(placeholders)} image placeholders but the images column "
-                f"holds {len(image_list)} images — counts must match to pair them by order."
-            )
-        for part, img in zip(placeholders, image_list, strict=True):
-            part[IMAGE_PART_PAYLOAD_KEY] = img
-        return messages
-
-    first_user = next((m for m in messages if m["role"] == "user"), None)
-    if first_user is None:
-        raise ValueError("images_field set but the conversation has no user turn to attach images to")
-    image_parts = [{"type": IMAGE_PART_TYPE, IMAGE_PART_PAYLOAD_KEY: img} for img in image_list]
-    content = first_user["content"]
-    text_parts = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
-    first_user["content"] = image_parts + text_parts
+    _attach_media_column(
+        messages,
+        images,
+        part_type=IMAGE_PART_TYPE,
+        payload_key=IMAGE_PART_PAYLOAD_KEY,
+        is_placeholder=is_image_placeholder,
+        column_label="images",
+    )
+    _attach_media_column(
+        messages,
+        audios,
+        part_type=AUDIO_PART_TYPE,
+        payload_key=AUDIO_PART_PAYLOAD_KEY,
+        is_placeholder=is_audio_placeholder,
+        column_label="audios",
+    )
     return messages
 
 
@@ -117,14 +148,23 @@ def build_vlm_row_processor(
     tools_field: str | None = None,
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
+    audios_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history. No
-    tokenizer: the render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
+    """Images and audio extracted and stored canonically, the conversation reshaped into history. No tokenizer: the
+    render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        history, images = build_vlm_history(
-            row[conversation_field],
-            row.get(images_field) if images_field else None,
+        conversation = resolve_json_value(row[conversation_field])
+        if conversation is None or isinstance(conversation, str):
+            raise ValueError(
+                f"The conversation column holds a string that is not a valid JSON conversation: {conversation}"
+            )
+        history, images, audios = extract_conversation_media(
+            normalize_vlm_conversation(
+                conversation,
+                row.get(images_field) if images_field else None,
+                row.get(audios_field) if audios_field else None,
+            ),
             system_prompt=system_prompt,
             model_supports_system_role=model_supports_system_role,
         )
@@ -138,6 +178,7 @@ def build_vlm_row_processor(
         return {
             "history": history,
             "images": encode_conversation_images(images),
+            "audios": audios,
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -147,15 +188,15 @@ def build_vlm_row_processor(
 
 def vlm_map_features() -> datasets.Features:
     """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
-    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
-    multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
-    (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
+    ``string``, media parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a multiprocess
+    map's shard alignment or a later batch's cast."""
     return datasets.Features(
         {
             "history": [
                 {"role": datasets.Value("string"), "content": Json(), MESSAGE_FIELDS_KEY: datasets.Value("string")}
             ],
             "images": datasets.Sequence(datasets.Image()),
+            "audios": datasets.Sequence(datasets.Value("binary")),
             "tools_json": datasets.Value("string"),
             "reasoning_effort": datasets.Value("string"),
         }
@@ -239,6 +280,7 @@ def prepare_vlm_dataset(
         # The run dispatch takes such a column as image data without images_field, so the map has to read it too.
         "images_field": args.images_field
         or next((column for column in VLM_RAW_IMAGE_COLUMNS if column in ds["train"].column_names), None),
+        "audios_field": next((column for column in VLM_RAW_AUDIO_COLUMNS if column in ds["train"].column_names), None),
     }
     process_row = build_vlm_row_processor(**cache_key_extras)
     mapped = {}

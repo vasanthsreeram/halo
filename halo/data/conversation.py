@@ -11,9 +11,12 @@ from datasets import Json, LargeList, List, Value
 IMAGE_PART_TYPE = "image"
 IMAGE_PART_PAYLOAD_KEY = "image"
 IMAGE_PART_SOURCE_KEYS = ("path", "base64", "url")
+AUDIO_PART_TYPE = "audio"
+AUDIO_PART_PAYLOAD_KEY = "audio"
+AUDIO_PART_SOURCE_KEYS = ("path", "base64", "url")
 # No collator hands these to a processor, while chat templates render their placeholders.
 UNSUPPORTED_MEDIA_PART_TYPES = frozenset(
-    {"video", "audio", "image_url", "input_image", "video_url", "audio_url", "input_audio"}
+    {"video", "image_url", "input_image", "video_url", "audio_url", "input_audio"}
 )
 # What a template can write as text. ``thinking`` is a real part of the assistant turn on Mistral Small 4 and Command A+,
 # whose templates render it as their reasoning block; ``None`` is a part with no type.
@@ -109,6 +112,10 @@ def conversation_carries_images(conversation: Any) -> bool:
     return any(part.get("type") == IMAGE_PART_TYPE for part in _content_parts(conversation))
 
 
+def conversation_carries_audio(conversation: Any) -> bool:
+    return any(part.get("type") == AUDIO_PART_TYPE for part in _content_parts(conversation))
+
+
 def is_image_placeholder(part: dict) -> bool:
     """An image part with no source: a falsy ``image`` payload counts, as the images column fills those; Arrow pads the
     keys a part lacks with ``None``."""
@@ -119,6 +126,15 @@ def is_image_placeholder(part: dict) -> bool:
     )
 
 
+def is_audio_placeholder(part: dict) -> bool:
+    """An audio part with no source: a falsy ``audio`` payload counts, as the audios column fills those."""
+    return (
+        part.get("type") == AUDIO_PART_TYPE
+        and not part.get(AUDIO_PART_PAYLOAD_KEY)
+        and all(part.get(key) is None for key in AUDIO_PART_SOURCE_KEYS)
+    )
+
+
 def reject_unsupported_media_parts(conversation: Any, source: str) -> None:
     """Refused on the text and VLM pipelines alike: their placeholders would train with nothing behind them."""
     found = {part.get("type") for part in _content_parts(conversation)} & UNSUPPORTED_MEDIA_PART_TYPES
@@ -126,14 +142,23 @@ def reject_unsupported_media_parts(conversation: Any, source: str) -> None:
         raise ValueError(
             f"{source} carries {sorted(found)} content parts, which no Halo collator feeds a processor, so their "
             f"placeholders would train with nothing behind them. Images train from a '{IMAGE_PART_TYPE}' part whose "
-            f"source is '{IMAGE_PART_PAYLOAD_KEY}' or one of {list(IMAGE_PART_SOURCE_KEYS)}, or from an images column."
+            f"source is '{IMAGE_PART_PAYLOAD_KEY}' or one of {list(IMAGE_PART_SOURCE_KEYS)}, or from an images "
+            f"column; audio trains on multimodal SFT from an '{AUDIO_PART_TYPE}' part or an audios column."
+        )
+
+
+def reject_audio_content(conversation: Any, source: str) -> None:
+    """Refuse audio parts on image-only paths whose collator passes no waveforms to the processor."""
+    if conversation_carries_audio(conversation):
+        raise ValueError(
+            f"{source} carries an '{AUDIO_PART_TYPE}' content part, which this image-only path does not feed a "
+            f"processor, so its placeholders would train with no audio behind them. Train audio rows with SFT."
         )
 
 
 def reject_image_content(conversation: Any, source: str) -> None:
     """Refuse media parts on a text renderer, which would train placeholder tokens with no data behind them or drop the
-    part with no error: the per-row backstop for what the run-intent dispatch cannot see. Run routing keeps reading
-    :func:`conversation_carries_images`, as the VLM path extracts only ``image`` parts."""
+    part with no error: the per-row backstop for what the run-intent dispatch cannot see."""
     reject_unsupported_media_parts(conversation, source)
     if conversation_carries_images(conversation):
         raise ValueError(
@@ -141,6 +166,12 @@ def reject_image_content(conversation: Any, source: str) -> None:
             f"renders images as placeholder tokens with no pixels behind them. Train it on the VLM "
             f"path: a multimodal checkpoint plus image data (an 'images'/'image' column, or "
             f"images_field naming one) routes there, and offline VLM preprocessing takes --is_vlm."
+        )
+    if conversation_carries_audio(conversation):
+        raise ValueError(
+            f"{source} carries an audio content part, but this row is on the TEXT pipeline, which "
+            f"renders audio as placeholder tokens with no waveform behind them. Train it on the "
+            f"multimodal SFT path with an audio-capable checkpoint."
         )
     # Each kind once; one with no type is the template's to refuse.
     other = sorted(

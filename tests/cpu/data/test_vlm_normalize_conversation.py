@@ -143,7 +143,6 @@ def test_an_image_part_nothing_filled_has_no_pixels_and_is_refused(part):
     [
         {"type": "video", "video": "/data/a.mp4"},
         {"type": "video", "path": "/data/a.mp4"},
-        {"type": "audio", "audio": "/data/a.wav"},
         {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
         {"type": "input_image", "image_url": "https://x/y.png"},
         {"type": "video_url", "video_url": {"url": "https://x/y.mp4"}},
