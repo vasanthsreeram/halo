@@ -40,7 +40,7 @@ def _make_wav_bytes(samples: np.ndarray, sample_rate: int = 16000, channels: int
 
 class _FakeAudioTokenizer:
     pad_token_id = 0
-    eos_token_id = 2
+    eos_token_id = 14
     unk_token_id = 3
     bos_token = None
     audio_token = "<|audio|>"
@@ -48,12 +48,11 @@ class _FakeAudioTokenizer:
     eoa_token = "<audio|>"
     audio_token_id = 10
     added_tokens_decoder = {}
-    all_special_ids = [0, 2, 3, 9, 10, 11]
+    all_special_ids = [0, 3, 9, 10, 11, 14]
 
     def __init__(self):
         self._vocab = {
             "<pad>": 0,
-            "<eos>": 2,
             "<unk>": 3,
             "<|audio>": 9,
             "<|audio|>": 10,
@@ -63,34 +62,36 @@ class _FakeAudioTokenizer:
             "<turn|>": 14,
             "transcribe": 15,
             "hello": 16,
+            "q": 17,
+            "a": 18,
         }
+        self._inv = {v: k for k, v in self._vocab.items()}
+        self._ordered = sorted(self._vocab.keys(), key=len, reverse=True)
 
     def get_vocab(self):
         return dict(self._vocab)
 
-    def convert_ids_to_tokens(self, token_id):
-        for tok, tid in self._vocab.items():
-            if tid == token_id:
-                return tok
-        return "<unk>"
+    def convert_ids_to_tokens(self, token_ids):
+        if isinstance(token_ids, int):
+            return self._inv.get(token_ids, "<unk>")
+        return [self._inv.get(tid, "<unk>") for tid in token_ids]
 
     def encode(self, text, add_special_tokens=False):
         return self(text, add_special_tokens=add_special_tokens)["input_ids"]
 
     def __call__(self, text, add_special_tokens=False):
         ids = []
-        for tok in (
-            "<|turn>user\n",
-            "<|audio>",
-            "<|audio|>",
-            "<audio|>",
-            "transcribe",
-            "<|turn>model\n",
-            "hello",
-            "<turn|>",
-        ):
-            if tok in text:
-                ids.append(self._vocab[tok])
+        pos = 0
+        while pos < len(text):
+            matched = False
+            for tok in self._ordered:
+                if text.startswith(tok, pos):
+                    ids.append(self._vocab[tok])
+                    pos += len(tok)
+                    matched = True
+                    break
+            if not matched:
+                pos += 1
         return {"input_ids": ids}
 
 
