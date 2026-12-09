@@ -1,0 +1,49 @@
+model_name_or_path: google/gemma-4-E2B-it
+
+dataset:
+- vasanth009/halo-gemma4-clean-train@train
+conversation_field: messages
+test_size: 0.02
+
+attn_implementation: sdpa
+packing: false
+max_length: 1536
+gradient_checkpointing: false
+
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 8
+gradient_accumulation_steps: 2
+num_train_epochs: 3.0
+
+optim: adamw_torch_fused
+tf32: true
+learning_rate: 1.5e-04
+lr_scheduler_type: cosine
+warmup_steps: 100
+weight_decay: 0.01
+
+save_steps: 500
+eval_strategy: steps
+eval_steps: 500
+save_total_limit: 2
+save_only_model: true
+output_dir: /tmp/gemma4-e2b-diar-sft-v3
+
+logging_steps: 10
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 10
+dataloader_pin_memory: true
+dataloader_prefetch_factor: 4
+seed: 42
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target_modules: all-linear
+
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+pad_token: <pad>

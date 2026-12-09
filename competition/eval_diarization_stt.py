@@ -196,10 +196,26 @@ def score_clip(ref_segs: list[dict], hyp_segs: list[dict], duration_sec: float, 
     }
 
 
-def evaluate_model_once(model, processor, dataset, max_samples: int, batch_size: int, max_new_tokens: int, seed: int) -> dict:
+def evaluate_model_once(
+    model,
+    processor,
+    dataset,
+    max_samples: int,
+    batch_size: int,
+    max_new_tokens: int,
+    seed: int,
+    repetition_penalty: float = 1.08,
+) -> dict:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+    eos_ids: list[int] = []
+    if processor.tokenizer.eos_token_id is not None:
+        eos_ids.append(int(processor.tokenizer.eos_token_id))
+    turn_id = processor.tokenizer.convert_tokens_to_ids("<turn|>")
+    if isinstance(turn_id, int) and turn_id >= 0 and turn_id not in eos_ids:
+        eos_ids.append(turn_id)
 
     total = len(dataset) if max_samples <= 0 else min(max_samples, len(dataset))
     agg_all = defaultdict(float)
@@ -223,14 +239,18 @@ def evaluate_model_once(model, processor, dataset, max_samples: int, batch_size:
         inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
         in_len = inputs["input_ids"].shape[-1]
 
+        gen_kwargs: dict = {
+            "max_new_tokens": max_new_tokens,
+            "do_sample": True,
+            "temperature": 0.2,
+            "top_p": 0.95,
+            "repetition_penalty": repetition_penalty,
+        }
+        if eos_ids:
+            gen_kwargs["eos_token_id"] = eos_ids
+
         with torch.inference_mode():
-            gen = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-                temperature=0.2,
-                top_p=0.95,
-            )
+            gen = model.generate(**inputs, **gen_kwargs)
 
         for idx, meta in enumerate(metas):
             pred_text = processor.decode(gen[idx, in_len:], skip_special_tokens=True)
@@ -311,7 +331,16 @@ def score_model_report(model_id: str, base_model_id: str, processor, ds, args, s
     t0 = time.time()
     model = load_eval_model(model_id, base_model_id)
     per_seed = [
-        evaluate_model_once(model, processor, ds, args.max_samples, args.batch_size, args.max_new_tokens, seed)
+        evaluate_model_once(
+            model,
+            processor,
+            ds,
+            args.max_samples,
+            args.batch_size,
+            args.max_new_tokens,
+            seed,
+            repetition_penalty=args.repetition_penalty,
+        )
         for seed in seeds
     ]
     del model
@@ -351,9 +380,10 @@ def main():
     parser.add_argument("--eval-dataset", type=str, required=True)
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--seeds", type=str, default="42,43,44")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--max-new-tokens", type=int, default=384)
+    parser.add_argument("--repetition-penalty", type=float, default=1.08)
     parser.add_argument("--out-json", type=Path, required=True)
     args = parser.parse_args()
 
