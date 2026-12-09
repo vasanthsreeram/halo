@@ -285,7 +285,6 @@ def main():
         bf16=True,
         tf32=True,
         gradient_checkpointing=False,
-        label_smoothing_factor=0.02,
         logging_steps=20,
         eval_strategy="steps",
         eval_steps=args.save_steps,
