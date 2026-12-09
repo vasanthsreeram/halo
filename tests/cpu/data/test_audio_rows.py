@@ -47,6 +47,8 @@ class _FakeAudioTokenizer:
     boa_token = "<|audio>"
     eoa_token = "<audio|>"
     audio_token_id = 10
+    added_tokens_decoder = {}
+    all_special_ids = [0, 2, 3, 9, 10, 11]
 
     def __init__(self):
         self._vocab = {

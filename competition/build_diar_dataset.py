@@ -294,7 +294,7 @@ def load_librispeech_pool(parquet_dirs: list[Path], max_utts_per_spk: int = 35) 
                 dur = wav.shape[0] / TARGET_SR
                 if 1.5 <= dur <= 7.5:
                     pool[spk].append((wav, clean))
-    return dict(pool)
+    return {k: v for k, v in pool.items() if v}
 
 
 def speed_perturb_1d(wav: np.ndarray, factor: float) -> np.ndarray:
