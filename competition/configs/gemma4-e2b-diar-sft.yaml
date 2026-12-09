@@ -17,7 +17,7 @@ num_train_epochs: 2.0
 
 learning_rate: 1.5e-04
 lr_scheduler_type: cosine
-warmup_ratio: 0.05
+warmup_steps: 50
 weight_decay: 0.01
 
 save_steps: 250
