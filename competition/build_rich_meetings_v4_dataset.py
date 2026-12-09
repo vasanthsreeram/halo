@@ -14,11 +14,13 @@ import glob
 import json
 import random
 import re
+import shutil
 import sys
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from huggingface_hub import snapshot_download
 
 from competition.build_clean_v3_dataset import (
     load_gsm8k_retention,
@@ -483,6 +485,12 @@ def stream_word_exact_notsofar(
     }
 
 
+def _purge_hf_cache() -> None:
+    for p in (Path.home() / ".cache" / "huggingface", Path("/root/.cache/huggingface")):
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--notsofar-dir", type=Path, required=True)
@@ -495,29 +503,43 @@ def main():
     parser.add_argument("--max-notsofar", type=int, default=11000)
     parser.add_argument("--num-shards", type=int, default=24)
     parser.add_argument("--strip-tags", action="store_true", default=False)
+    parser.add_argument(
+        "--stage-downloads",
+        action="store_true",
+        default=False,
+        help="Download each raw corpus on demand and immediately delete it + HF cache after streaming (keeps disk <17 GB).",
+    )
     parser.add_argument("--seed", type=int, default=2030)
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
+    streamer = ShuffledParquetStreamer(args.out_dir / "train", "train", args.num_shards, rng, flush_every=40)
 
-    # 1. Zero-audio metadata-only eval speaker/meeting collection (0 MB audio RAM)
+    # 1. AMI SDM: download -> verify test disjointness -> stream -> delete raw
+    if args.stage_downloads:
+        snapshot_download(
+            repo_id="edinburghcstr/ami",
+            repo_type="dataset",
+            local_dir=str(args.ami_asr_dir.parent),
+            allow_patterns=["sdm/train-*.parquet", "sdm/test-*.parquet"],
+            max_workers=8,
+        )
+        snapshot_download(
+            repo_id="diarizers-community/ami",
+            repo_type="dataset",
+            local_dir=str(args.ami_diar_dir.parent),
+            allow_patterns=["sdm/train-*.parquet", "sdm/test-*.parquet"],
+            max_workers=8,
+        )
+        _purge_hf_cache()
+
     ami_ev_by_m = load_ami_asr_by_meeting(args.ami_asr_dir, "test")
     ami_ev_m = set(ami_ev_by_m.keys())
     ami_ev_s = {u["speaker"] for utts in ami_ev_by_m.values() for u in utts}
     del ami_ev_by_m
-
-    ns_tr_root = args.notsofar_dir / "benchmark-datasets" / "train_set" / "240825.1_train"
-    ns_ev_root = args.notsofar_dir / "benchmark-datasets" / "eval_set" / "240825.1_eval_full_with_GT"
-    ns_ev_s, ns_ev_m = collect_notsofar_eval_ids(ns_ev_root)
-    libri_ev_s = collect_libri_eval_speakers(args.libri_eval_dirs)
-    sys.stdout.write(
-        f"EVAL_GUARD_READY ami_ev_spks={len(ami_ev_s)} ns_ev_spks={len(ns_ev_s)} libri_ev_spks={len(libri_ev_s)}\n"
-    )
+    sys.stdout.write(f"EVAL_GUARD_AMI ami_ev_spks={len(ami_ev_s)} ami_ev_mtgs={len(ami_ev_m)}\n")
     sys.stdout.flush()
 
-    streamer = ShuffledParquetStreamer(args.out_dir / "train", "train", args.num_shards, rng, flush_every=40)
-
-    # 2. Stream adaptive non-cut AMI SDM directly to shards
     ami_stats = stream_adaptive_noncut_ami(
         args.ami_asr_dir,
         args.ami_diar_dir,
@@ -530,9 +552,33 @@ def main():
     )
     sys.stdout.write(f"STREAMED_AMI_OK {json.dumps(ami_stats)}\n")
     sys.stdout.flush()
+    if args.stage_downloads:
+        shutil.rmtree(args.ami_asr_dir.parent, ignore_errors=True)
+        shutil.rmtree(args.ami_diar_dir.parent, ignore_errors=True)
+        _purge_hf_cache()
     gc.collect()
 
-    # 3. Stream 4-mic word-exact NOTSOFAR directly to shards
+    # 2. NOTSOFAR: download -> verify eval disjointness -> stream 4-mic -> delete raw
+    if args.stage_downloads:
+        snapshot_download(
+            repo_id="microsoft/NOTSOFAR",
+            repo_type="dataset",
+            local_dir=str(args.notsofar_dir),
+            allow_patterns=[
+                "benchmark-datasets/train_set/240825.1_train/**/gt_transcription.json",
+                "benchmark-datasets/train_set/240825.1_train/**/sc_*/ch0.wav",
+                "benchmark-datasets/eval_set/240825.1_eval_full_with_GT/**/gt_transcription.json",
+            ],
+            max_workers=8,
+        )
+        _purge_hf_cache()
+
+    ns_tr_root = args.notsofar_dir / "benchmark-datasets" / "train_set" / "240825.1_train"
+    ns_ev_root = args.notsofar_dir / "benchmark-datasets" / "eval_set" / "240825.1_eval_full_with_GT"
+    ns_ev_s, ns_ev_m = collect_notsofar_eval_ids(ns_ev_root)
+    sys.stdout.write(f"EVAL_GUARD_NOTSOFAR ns_ev_spks={len(ns_ev_s)} ns_ev_mtgs={len(ns_ev_m)}\n")
+    sys.stdout.flush()
+
     ns_stats = stream_word_exact_notsofar(
         ns_tr_root,
         streamer,
@@ -544,9 +590,24 @@ def main():
     )
     sys.stdout.write(f"STREAMED_NOTSOFAR_OK {json.dumps(ns_stats)}\n")
     sys.stdout.flush()
+    if args.stage_downloads:
+        shutil.rmtree(args.notsofar_dir, ignore_errors=True)
+        _purge_hf_cache()
     gc.collect()
 
-    # 4. Synthesize & stream hard conversational LibriSpeech (1-6 spk) in small batches
+    # 3. LibriSpeech: download -> verify test.clean disjointness -> synthesize & stream -> delete raw
+    if args.stage_downloads:
+        libri_root = args.libri_train_dir.parent.parent
+        snapshot_download(
+            repo_id="openslr/librispeech_asr",
+            repo_type="dataset",
+            local_dir=str(libri_root),
+            allow_patterns=["all/train.clean.100/*.parquet", "all/test.clean/*.parquet"],
+            max_workers=8,
+        )
+        _purge_hf_cache()
+
+    libri_ev_s = collect_libri_eval_speakers(args.libri_eval_dirs)
     libri_tr_pool = load_librispeech_pool([args.libri_train_dir], max_utts_per_spk=35)
     assert set(libri_tr_pool).isdisjoint(libri_ev_s), "LibriSpeech speaker leak!"
     libri_counts = {1: 400, 2: 800, 3: 900, 4: 700, 5: 500, 6: 300}
@@ -564,17 +625,21 @@ def main():
         libri_written += len(batch_rows)
         del batch_rows
     del libri_tr_pool
+    if args.stage_downloads:
+        shutil.rmtree(args.libri_train_dir.parent.parent, ignore_errors=True)
+        _purge_hf_cache()
     gc.collect()
     sys.stdout.write(f"STREAMED_LIBRI_OK rows={libri_written}\n")
     sys.stdout.flush()
 
-    # 5. Stream 800 GSM8K general-retention rows
+    # 4. Stream 800 GSM8K general-retention rows
     gsm_rows = load_gsm8k_retention(800, rng)
     for r in gsm_rows:
         streamer.add(r, strip_tags=False)
     gsm_written = len(gsm_rows)
     del gsm_rows
     total_written = streamer.close()
+    _purge_hf_cache()
 
     summary = {
         "train_rows": total_written,
