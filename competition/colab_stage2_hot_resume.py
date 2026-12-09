@@ -104,13 +104,14 @@ def find_latest_hf_checkpoint(out_dir: Path) -> str | None:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init-model", type=str, required=True)
+    parser.add_argument("--base-model", type=str, default="google/gemma-4-E2B-it")
     parser.add_argument("--train-parquet-dir", type=str, default="/content/halo-v3-parquets/train")
     parser.add_argument("--out-dir", type=Path, default=Path("/content/gemma4-e2b-v4-colab-aug-fft"))
     parser.add_argument("--epochs", type=float, default=2.0)
-    parser.add_argument("--audio-lr", type=float, default=2.0e-5)
+    parser.add_argument("--audio-lr", type=float, default=1.5e-5)
     parser.add_argument("--llm-lr", type=float, default=1.2e-5)
-    parser.add_argument("--bs", type=int, default=6)
-    parser.add_argument("--ga", type=int, default=3)
+    parser.add_argument("--bs", type=int, default=4)
+    parser.add_argument("--ga", type=int, default=4)
     parser.add_argument("--save-steps", type=int, default=300)
     parser.add_argument("--strip-tags", action="store_true", default=False)
     parser.add_argument("--hard-libri-cap", type=int, default=2200)
@@ -156,12 +157,25 @@ def main():
     )
 
     attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
-    model = AutoModelForMultimodalLM.from_pretrained(
-        args.init_model,
-        dtype=torch.bfloat16,
-        device_map="cuda",
-        attn_implementation=attn_impl,
-    )
+    init_p = Path(args.init_model)
+    if init_p.exists() and (init_p / "adapter_config.json").is_file():
+        from peft import PeftModel
+
+        print(f"MERGING_LOCAL_PEFT_ADAPTER base={args.base_model} adapter={args.init_model}", flush=True)
+        base_m = AutoModelForMultimodalLM.from_pretrained(
+            args.base_model,
+            dtype=torch.bfloat16,
+            device_map="cuda",
+            attn_implementation=attn_impl,
+        )
+        model = PeftModel.from_pretrained(base_m, args.init_model).merge_and_unload()
+    else:
+        model = AutoModelForMultimodalLM.from_pretrained(
+            args.init_model,
+            dtype=torch.bfloat16,
+            device_map="cuda",
+            attn_implementation=attn_impl,
+        )
     model.config.use_cache = False
 
     # Freeze ONLY vision tower; train ALL Audio Conformer + Audio Projector + LLM weights natively!
@@ -219,17 +233,25 @@ def main():
                         wav = augment_waveform_zero_shift(wav)
                     audios.append(wav)
                     has_any_audio = True
+            # CRITICAL: NEVER pass truncation=True / max_length=1536 to Gemma4Processor when audio is present!
+            # Gemma4Processor forwards max_length to Gemma4AudioFeatureExtractor, which truncates raw 16kHz waveforms
+            # to 1,536 samples (0.096s = 3 audio tokens) and blinds the model!
             kwargs = {
                 "text": texts,
                 "return_tensors": "pt",
                 "padding": True,
-                "truncation": True,
-                "max_length": 1536,
                 "add_special_tokens": False,
             }
             if has_any_audio:
                 kwargs["audio"] = audios
             batch = processor(**kwargs)
+            # Only cap sequence tokens AFTER audio feature extraction (all clips are <=24s -> ~600 audio + ~350 text)
+            if batch["input_ids"].shape[1] > 1536:
+                batch["input_ids"] = batch["input_ids"][:, :1536]
+                if "attention_mask" in batch:
+                    batch["attention_mask"] = batch["attention_mask"][:, :1536]
+                if "token_type_ids" in batch:
+                    batch["token_type_ids"] = batch["token_type_ids"][:, :1536]
             labels = batch["input_ids"].clone()
             pad_id = processor.tokenizer.pad_token_id
             for i in range(labels.shape[0]):
@@ -280,6 +302,17 @@ def main():
         report_to="none",
         seed=args.seed,
     )
+
+    # Sanity-check first audio batch BEFORE training to guarantee full waveform features (never 0.096s truncation!)
+    sanity_collator = make_collate(is_train=False)
+    for probe_i in range(min(20, len(tr_ds))):
+        if tr_ds[probe_i]["audios"]:
+            sb = sanity_collator([tr_ds[probe_i]])
+            n_aud_toks = int((sb["input_ids"][0] == 258881).sum().item())
+            feat_shape = tuple(sb["input_features"].shape) if "input_features" in sb else None
+            print(f"AUDIO_SANITY_PASS seq_len={sb['input_ids'].shape[1]} audio_tokens={n_aud_toks} input_features={feat_shape}", flush=True)
+            assert n_aud_toks >= 50, f"AUDIO TRUNCATION BUG DETECTED: only {n_aud_toks} audio tokens!"
+            break
 
     trainer = DualCollatorTrainer(
         model=model,
