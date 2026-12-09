@@ -22,8 +22,6 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-pytestmark = pytest.mark.cpu
-
 
 def _make_wav_bytes(samples: np.ndarray, sample_rate: int = 16000, channels: int = 1) -> bytes:
     pcm = np.clip(samples * 32767.0, -32768.0, 32767.0).astype("<i2")
@@ -217,3 +215,7 @@ def test_audio_column_and_embedded_parts_route_and_collate(tmp_path):
         assert mask.any()
         assert torch.all(batch["labels"][mask] == LABEL_IGNORE_INDEX)
     assert (batch["labels"] == 16).any()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
