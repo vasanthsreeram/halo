@@ -1,0 +1,325 @@
+"""Reproducible multi-seed evaluator for joint overlapping speaker diarisation and STT."""
+
+import argparse
+import io
+import json
+import math
+import re
+import sys
+import time
+import wave
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import torch
+from datasets import load_dataset
+from scipy.io import wavfile
+from scipy.optimize import linear_sum_assignment
+from scipy.signal import resample_poly
+from transformers import AutoModelForMultimodalLM, AutoProcessor
+
+TARGET_SR = 16000
+LINE_RE = re.compile(
+    r"^\s*(?:\[\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*\]\s*)?"
+    r"(?:<\s*(spk\d+)\s*>|(?:speaker\s*(\d+))\s*:?)\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def normalize_text(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9'\s]", " ", (text or "").lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def decode_wav_bytes(wav_bytes: bytes) -> np.ndarray:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+            ch = handle.getnchannels()
+            sw = handle.getsampwidth()
+            sr = handle.getframerate()
+            frames = handle.readframes(handle.getnframes())
+        if sw == 2:
+            arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+            if ch > 1:
+                arr = arr.reshape(-1, ch).mean(axis=-1)
+            if sr != TARGET_SR and arr.size > 0:
+                g = math.gcd(int(sr), TARGET_SR)
+                arr = resample_poly(arr, TARGET_SR // g, int(sr) // g).astype(np.float32)
+            return np.ascontiguousarray(arr, dtype=np.float32)
+    except wave.Error:
+        pass
+    sr, raw = wavfile.read(io.BytesIO(wav_bytes))
+    arr = np.asarray(raw)
+    if arr.dtype.kind in ("i", "u"):
+        arr = arr.astype(np.float32) / float(np.iinfo(arr.dtype).max)
+    else:
+        arr = arr.astype(np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=-1)
+    if sr != TARGET_SR and arr.size > 0:
+        g = math.gcd(int(sr), TARGET_SR)
+        arr = resample_poly(arr, TARGET_SR // g, int(sr) // g).astype(np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def word_edit_distance(ref_words: list[str], hyp_words: list[str]) -> int:
+    n, m = len(ref_words), len(hyp_words)
+    if n == 0:
+        return m
+    if m == 0:
+        return n
+    prev = list(range(m + 1))
+    for i in range(1, n + 1):
+        curr = [i] + [0] * m
+        rw = ref_words[i - 1]
+        for j in range(1, m + 1):
+            cost = 0 if rw == hyp_words[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[m]
+
+
+def parse_predicted_segments(raw_text: str, duration_sec: float) -> list[dict]:
+    segs = []
+    for line in (raw_text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = LINE_RE.match(line)
+        if m:
+            t0_s, t1_s, spk_tag, spk_num, txt = m.groups()
+            clean = normalize_text(txt)
+            if not clean:
+                continue
+            spk = spk_tag.lower() if spk_tag else f"spk{spk_num}"
+            t0 = float(t0_s) if t0_s is not None else 0.0
+            t1 = float(t1_s) if t1_s is not None else duration_sec
+            t0 = max(0.0, min(duration_sec, t0))
+            t1 = max(t0 + 0.1, min(duration_sec, t1))
+            segs.append({"start": t0, "end": t1, "speaker": spk, "text": clean})
+    if not segs:
+        fallback = normalize_text(re.sub(r"<[^>]+>", " ", raw_text or ""))
+        if fallback:
+            segs.append({"start": 0.0, "end": max(0.5, duration_sec), "speaker": "spk1", "text": fallback})
+    return segs
+
+
+def score_clip(ref_segs: list[dict], hyp_segs: list[dict], duration_sec: float, collar_sec: float = 5.0) -> dict:
+    ref_by_spk: dict[str, list[dict]] = defaultdict(list)
+    hyp_by_spk: dict[str, list[dict]] = defaultdict(list)
+    for s in ref_segs:
+        ref_by_spk[s["speaker"]].append(s)
+    for s in hyp_segs:
+        hyp_by_spk[s["speaker"]].append(s)
+
+    ref_spks = sorted(ref_by_spk.keys())
+    hyp_spks = sorted(hyp_by_spk.keys())
+    n_ref = len(ref_spks)
+    n_hyp = len(hyp_spks)
+    dim = max(n_ref, n_hyp, 1)
+
+    cost_cp = np.zeros((dim, dim), dtype=np.float64)
+    cost_tcp = np.zeros((dim, dim), dtype=np.float64)
+    ref_words_map = {
+        s: " ".join(x["text"] for x in sorted(ref_by_spk[s], key=lambda u: u["start"])).split() for s in ref_spks
+    }
+    hyp_words_map = {
+        s: " ".join(x["text"] for x in sorted(hyp_by_spk[s], key=lambda u: u["start"])).split() for s in hyp_spks
+    }
+
+    for i in range(dim):
+        rw = ref_words_map[ref_spks[i]] if i < n_ref else []
+        r_list = ref_by_spk[ref_spks[i]] if i < n_ref else []
+        for j in range(dim):
+            hw = hyp_words_map[hyp_spks[j]] if j < n_hyp else []
+            h_list = hyp_by_spk[hyp_spks[j]] if j < n_hyp else []
+            cost_cp[i, j] = word_edit_distance(rw, hw)
+            if not r_list or not h_list:
+                cost_tcp[i, j] = len(rw) + len(hw)
+            else:
+                filtered_hw = []
+                for h_seg in sorted(h_list, key=lambda u: u["start"]):
+                    if any(
+                        not (h_seg["end"] < r_seg["start"] - collar_sec or h_seg["start"] > r_seg["end"] + collar_sec)
+                        for r_seg in r_list
+                    ):
+                        filtered_hw.extend(h_seg["text"].split())
+                extra_unmatched = len(hw) - len(filtered_hw)
+                cost_tcp[i, j] = word_edit_distance(rw, filtered_hw) + extra_unmatched
+
+    r_ind, c_ind = linear_sum_assignment(cost_cp)
+    cp_edits = float(cost_cp[r_ind, c_ind].sum())
+    r_t, c_t = linear_sum_assignment(cost_tcp)
+    tcp_edits = float(cost_tcp[r_t, c_t].sum())
+    total_ref_words = max(1, sum(len(w) for w in ref_words_map.values()))
+
+    n_frames = max(1, int(math.ceil(duration_sec * 10.0)))
+    ref_grid = np.zeros((n_ref, n_frames), dtype=np.float32)
+    hyp_grid = np.zeros((n_hyp, n_frames), dtype=np.float32)
+    for i, spk in enumerate(ref_spks):
+        for seg in ref_by_spk[spk]:
+            f0 = max(0, int(round(seg["start"] * 10.0)))
+            f1 = min(n_frames, max(f0 + 1, int(round(seg["end"] * 10.0))))
+            ref_grid[i, f0:f1] = 1.0
+    for j, spk in enumerate(hyp_spks):
+        for seg in hyp_by_spk[spk]:
+            f0 = max(0, int(round(seg["start"] * 10.0)))
+            f1 = min(n_frames, max(f0 + 1, int(round(seg["end"] * 10.0))))
+            hyp_grid[j, f0:f1] = 1.0
+
+    der_cost = np.zeros((dim, dim), dtype=np.float64)
+    for i in range(n_ref):
+        for j in range(n_hyp):
+            der_cost[i, j] = -float(np.sum(ref_grid[i] * hyp_grid[j]))
+    dr_ind, dc_ind = linear_sum_assignment(der_cost)
+    matched_frames = sum(
+        float(np.sum(ref_grid[r] * hyp_grid[c])) for r, c in zip(dr_ind, dc_ind, strict=True) if r < n_ref and c < n_hyp
+    )
+    ref_cnt = ref_grid.sum(axis=0) if n_ref > 0 else np.zeros(n_frames)
+    hyp_cnt = hyp_grid.sum(axis=0) if n_hyp > 0 else np.zeros(n_frames)
+    total_speech_frames = max(1.0, float(ref_cnt.sum()))
+    miss = float(np.maximum(ref_cnt - hyp_cnt, 0.0).sum())
+    fa = float(np.maximum(hyp_cnt - ref_cnt, 0.0).sum())
+    conf = max(0.0, float(np.minimum(ref_cnt, hyp_cnt).sum()) - matched_frames)
+
+    return {
+        "cp_edits": cp_edits,
+        "tcp_edits": tcp_edits,
+        "ref_words": total_ref_words,
+        "der_num": miss + fa + conf,
+        "der_den": total_speech_frames,
+        "count_exact": 1.0 if n_hyp == n_ref else 0.0,
+        "count_abs_err": abs(n_hyp - n_ref),
+    }
+
+
+def evaluate_model_once(model, processor, dataset, max_samples: int, batch_size: int, max_new_tokens: int, seed: int) -> dict:
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    total = len(dataset) if max_samples <= 0 else min(max_samples, len(dataset))
+    agg_all = defaultdict(float)
+    agg_by_source: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    sample_previews = []
+
+    for start in range(0, total, batch_size):
+        end = min(total, start + batch_size)
+        rows = [dataset[i] for i in range(start, end)]
+        prompts = []
+        audios = []
+        metas = []
+        for row in rows:
+            msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
+            user_only = [m for m in msgs if m["role"] != "assistant"]
+            prompts.append(processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True))
+            audios.append(decode_wav_bytes(row["audios"][0]))
+            metas.append(json.loads(row["meta"]))
+
+        inputs = processor(text=prompts, audio=audios, return_tensors="pt", padding=True, add_special_tokens=False)
+        inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+        in_len = inputs["input_ids"].shape[-1]
+
+        with torch.inference_mode():
+            gen = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=0.2,
+                top_p=0.95,
+            )
+
+        for idx, meta in enumerate(metas):
+            pred_text = processor.decode(gen[idx, in_len:], skip_special_tokens=True)
+            hyp_segs = parse_predicted_segments(pred_text, float(meta["duration_sec"]))
+            sc = score_clip(meta["segments"], hyp_segs, float(meta["duration_sec"]))
+            src = meta["source"]
+            if src == "ami_sdm":
+                src = "ami_sdm_overlap" if meta.get("num_overlaps", 0) >= 1 else "ami_sdm_clean"
+            for bucket in (agg_all, agg_by_source[src]):
+                for k, v in sc.items():
+                    bucket[k] += v
+                bucket["n"] += 1.0
+            if len(sample_previews) < 4:
+                sample_previews.append({"source": src, "meta_spk": meta["num_speakers"], "pred": pred_text[:300]})
+
+    def finalize(b: dict[str, float]) -> dict:
+        cp_wer = b["cp_edits"] / max(1.0, b["ref_words"])
+        tcp_wer = b["tcp_edits"] / max(1.0, b["ref_words"])
+        der = b["der_num"] / max(1.0, b["der_den"])
+        return {
+            "n": int(b["n"]),
+            "cp_wer_pct": round(cp_wer * 100.0, 2),
+            "word_acc_pct": round((1.0 - cp_wer) * 100.0, 2),
+            "tcp_wer_pct": round(tcp_wer * 100.0, 2),
+            "der_pct": round(der * 100.0, 2),
+            "count_acc_pct": round((b["count_exact"] / max(1.0, b["n"])) * 100.0, 2),
+            "count_mae": round(b["count_abs_err"] / max(1.0, b["n"]), 3),
+        }
+
+    return {
+        "seed": seed,
+        "overall": finalize(agg_all),
+        "by_source": {k: finalize(v) for k, v in sorted(agg_by_source.items())},
+        "previews": sample_previews,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", type=str, required=True)
+    parser.add_argument("--base-model", type=str, default="google/gemma-4-E2B-it")
+    parser.add_argument("--eval-dataset", type=str, required=True)
+    parser.add_argument("--split", type=str, default="train")
+    parser.add_argument("--seeds", type=str, default="42,43,44")
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--max-samples", type=int, default=0)
+    parser.add_argument("--max-new-tokens", type=int, default=384)
+    parser.add_argument("--out-json", type=Path, required=True)
+    args = parser.parse_args()
+
+    t0 = time.time()
+    processor = AutoProcessor.from_pretrained(args.base_model)
+    processor.tokenizer.padding_side = "left"
+    model = AutoModelForMultimodalLM.from_pretrained(
+        args.model,
+        dtype=torch.bfloat16,
+        device_map="auto",
+        attn_implementation="sdpa",
+    )
+    model.eval()
+
+    ds = load_dataset(args.eval_dataset, split=args.split)
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    per_seed = [
+        evaluate_model_once(model, processor, ds, args.max_samples, args.batch_size, args.max_new_tokens, seed)
+        for seed in seeds
+    ]
+
+    mean_cp = float(np.mean([r["overall"]["cp_wer_pct"] for r in per_seed]))
+    mean_tcp = float(np.mean([r["overall"]["tcp_wer_pct"] for r in per_seed]))
+    mean_der = float(np.mean([r["overall"]["der_pct"] for r in per_seed]))
+    mean_acc = round(100.0 - mean_cp, 2)
+
+    report = {
+        "model": args.model,
+        "eval_dataset": args.eval_dataset,
+        "seeds": seeds,
+        "elapsed_sec": round(time.time() - t0, 1),
+        "mean_overall": {
+            "cp_wer_pct": round(mean_cp, 2),
+            "word_acc_pct": mean_acc,
+            "tcp_wer_pct": round(mean_tcp, 2),
+            "der_pct": round(mean_der, 2),
+        },
+        "per_seed": per_seed,
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    sys.stdout.write(json.dumps(report["mean_overall"], indent=2) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
