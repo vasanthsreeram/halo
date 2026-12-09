@@ -283,12 +283,17 @@ def _is_peft_adapter(model_id: str) -> bool:
 
 
 def load_eval_model(model_id: str, base_model_id: str):
+    if torch.cuda.is_available():
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+    attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
     if _is_peft_adapter(model_id):
         base = AutoModelForMultimodalLM.from_pretrained(
             base_model_id,
             dtype=torch.bfloat16,
             device_map="auto",
-            attn_implementation="sdpa",
+            attn_implementation=attn_impl,
         )
         model = PeftModel.from_pretrained(base, model_id).merge_and_unload()
     else:
@@ -296,7 +301,7 @@ def load_eval_model(model_id: str, base_model_id: str):
             model_id,
             dtype=torch.bfloat16,
             device_map="auto",
-            attn_implementation="sdpa",
+            attn_implementation=attn_impl,
         )
     model.eval()
     return model
