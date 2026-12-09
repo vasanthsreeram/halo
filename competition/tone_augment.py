@@ -1,11 +1,10 @@
-"""Pure numpy/scipy intra-speaker tone-shift augmentation and fast F0 estimation for diarisation training."""
+"""Pure numpy/scipy formant-preserving intra-speaker augmentation and fast F0 estimation for diarisation training."""
 
 import math
 import random
-from fractions import Fraction
 
 import numpy as np
-from scipy.signal import butter, resample_poly, sosfiltfilt
+from scipy.signal import butter, fftconvolve, sosfiltfilt
 
 TARGET_SR = 16000
 MAX_PEAK = 0.98
@@ -30,92 +29,31 @@ def _soft_limit(wav: np.ndarray, peak_cap: float = MAX_PEAK) -> np.ndarray:
     return np.ascontiguousarray(limited, dtype=np.float32)
 
 
-def _wsola_time_scale_exact(wav: np.ndarray, target_len: int, sr: int = TARGET_SR) -> np.ndarray:
-    """Fast vectorized WSOLA time-scale modification returning exact target_len samples."""
-    src = np.asarray(wav, dtype=np.float32)
-    src_len = src.shape[0]
-    if target_len <= 0:
-        return np.zeros(0, dtype=np.float32)
-    if src_len == 0:
-        return np.zeros(target_len, dtype=np.float32)
-    if src_len == target_len:
-        return np.ascontiguousarray(src.copy(), dtype=np.float32)
-
-    win_len = int(round(0.030 * sr))
-    if win_len % 2 == 1:
-        win_len += 1
-    win_len = max(32, min(win_len, src_len, target_len))
-    if win_len % 2 == 1:
-        win_len -= 1
-    syn_hop = max(16, win_len // 2)
-
-    if src_len <= win_len + 4 or target_len <= win_len + 4:
-        src_x = np.linspace(0.0, max(0, src_len - 1), target_len, dtype=np.float32)
-        return np.interp(src_x, np.arange(src_len, dtype=np.float32), src).astype(np.float32)
-
-    delta = min(int(round(0.008 * sr)), max(8, (src_len - win_len) // 2))
-    # Periodic Hann window has exact Constant Overlap-Add (COLA = 1.0) at 50% hop.
-    win = (0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(win_len, dtype=np.float32) / float(win_len))).astype(
-        np.float32
-    )
-
-    out = np.zeros(target_len + win_len, dtype=np.float32)
-    win_sum = np.zeros(target_len + win_len, dtype=np.float32)
-
-    n_frames = max(1, int(math.ceil(max(0, target_len - win_len) / float(syn_hop))) + 1)
-    max_in_pos = max(0, src_len - win_len)
-    ana_step = float(max_in_pos) / float(max(1, n_frames - 1))
-
-    prev_in_pos = 0
-    for f_idx in range(n_frames):
-        out_pos = f_idx * syn_hop
-        if out_pos >= target_len:
-            break
-        if f_idx == 0:
-            best_in = 0
-        else:
-            nom_in = int(round(f_idx * ana_step))
-            nom_in = max(0, min(max_in_pos, nom_in))
-            nat_pos = prev_in_pos + syn_hop
-            if nat_pos + win_len <= src_len and delta > 0:
-                ref = src[nat_pos : nat_pos + win_len]
-                s_lo = max(0, nom_in - delta)
-                s_hi = min(max_in_pos, nom_in + delta)
-                if s_hi > s_lo:
-                    search_buf = src[s_lo : s_hi + win_len]
-                    corr = np.correlate(search_buf, ref, mode="valid")
-                    best_in = s_lo + int(np.argmax(corr))
-                else:
-                    best_in = nom_in
-            else:
-                best_in = nom_in
-
-        frame = src[best_in : best_in + win_len]
-        out[out_pos : out_pos + win_len] += frame * win
-        win_sum[out_pos : out_pos + win_len] += win
-        prev_in_pos = best_in
-
-    out = out[:target_len]
-    win_sum = win_sum[:target_len]
-    valid = win_sum > 1e-4
-    out[valid] /= win_sum[valid]
-    if not np.all(valid):
-        # Smoothly fill any trailing uncovered tail from the end of src.
-        tail_n = int(np.sum(~valid))
-        if tail_n > 0:
-            out[~valid] = src[-tail_n:] if tail_n <= src_len else 0.0
-    return np.ascontiguousarray(out, dtype=np.float32)
-
-
-def _apply_loudness_shift(wav: np.ndarray, rng: random.Random, *, min_abs_db: float = 3.0) -> np.ndarray:
-    """Shift turn loudness between -8 dB (quiet/whisper) and +7 dB (loud/emphatic) with soft limiter."""
-    db = rng.uniform(-8.0, -min_abs_db) if rng.random() < 0.5 else rng.uniform(min_abs_db, 7.0)
+def _apply_loudness_shift(
+    wav: np.ndarray,
+    rng: random.Random,
+    *,
+    min_abs_db: float = 3.0,
+    max_down_db: float = 7.0,
+    max_up_db: float = 6.0,
+) -> np.ndarray:
+    """Shift turn loudness between -7 dB (quiet/whisper-like) and +6 dB (loud/emphatic) with soft limiter."""
+    lo_down = max(min_abs_db, max_down_db)
+    hi_up = max(min_abs_db, max_up_db)
+    db = rng.uniform(-lo_down, -min_abs_db) if rng.random() < 0.5 else rng.uniform(min_abs_db, hi_up)
     gain = float(10.0 ** (db / 20.0))
     return _soft_limit(wav * gain)
 
 
-def _apply_spectral_tilt(wav: np.ndarray, sr: int, rng: random.Random, *, max_db: float = 7.0) -> np.ndarray:
-    """Apply zero-phase 2nd-order Butterworth shelf EQ (+/- 3.5..7 dB muffled vs bright presence)."""
+def _apply_spectral_tilt(
+    wav: np.ndarray,
+    sr: int,
+    rng: random.Random,
+    *,
+    min_db: float = 3.0,
+    max_db: float = 6.0,
+) -> np.ndarray:
+    """Apply zero-phase 2nd-order Butterworth shelf EQ (+/- 3..6 dB muffled vs bright) preserving formant frequencies."""
     if wav.shape[0] < 32:
         return _soft_limit(wav)
     nyq = 0.5 * float(sr)
@@ -125,7 +63,9 @@ def _apply_spectral_tilt(wav: np.ndarray, sr: int, rng: random.Random, *, max_db
     lp = sosfiltfilt(sos_lp, wav.astype(np.float64)).astype(np.float32)
     hp = wav - lp
 
-    db = rng.uniform(3.5, max_db) * (-1.0 if rng.random() < 0.5 else 1.0)
+    lo_db = min(min_db, max_db)
+    hi_db = max(min_db, max_db)
+    db = rng.uniform(lo_db, hi_db) * (-1.0 if rng.random() < 0.5 else 1.0)
     g_high = float(10.0 ** (db / 20.0))
     g_low = float(10.0 ** ((-0.28 * db) / 20.0))
     shaped = lp * g_low + hp * g_high
@@ -139,32 +79,71 @@ def _apply_spectral_tilt(wav: np.ndarray, sr: int, rng: random.Random, *, max_db
     return _soft_limit(shaped)
 
 
-def _apply_pitch_prosody(
+def _apply_room_reverb(
     wav: np.ndarray,
     sr: int,
     rng: random.Random,
     *,
-    min_semitones: float = 1.5,
-    max_semitones: float = 3.0,
+    rt60_range: tuple[float, float] = (0.15, 0.35),
+    wet_range: tuple[float, float] = (0.15, 0.35),
 ) -> np.ndarray:
-    """Shift pitch by +/- 1.5..3.0 semitones while preserving exact sample length via WSOLA."""
-    target_len = wav.shape[0]
-    if target_len < 64:
+    """Apply deterministic early reflections + short diffuse decay via fftconvolve (100% formant-preserving)."""
+    n = wav.shape[0]
+    if n < 32:
         return _soft_limit(wav)
-    semitones = rng.uniform(min_semitones, max_semitones) * (-1.0 if rng.random() < 0.5 else 1.0)
-    pitch_ratio = float(2.0 ** (semitones / 12.0))
-    # Anti-aliased polyphase resample changes pitch by (down / up) ~= pitch_ratio, then WSOLA restores exact duration.
-    frac = Fraction(1.0 / pitch_ratio).limit_denominator(48)
-    up, down = int(frac.numerator), int(frac.denominator)
-    if up == down:
-        return _soft_limit(wav)
-    resampled = resample_poly(wav.astype(np.float32), up, down).astype(np.float32)
-    restored = _wsola_time_scale_exact(resampled, target_len, sr=sr)
-    return _soft_limit(restored)
+
+    rt60 = rng.uniform(rt60_range[0], rt60_range[1])
+    wet_mix = rng.uniform(wet_range[0], wet_range[1])
+    ir_len = max(32, int(round(min(rt60 * 1.15, 0.40) * sr)))
+    tau = max(1e-3, rt60 / math.log(1000.0))
+
+    # Discrete early reflections (5-45 ms) simulating table/wall bounces when turning away from the mic.
+    early = np.zeros(ir_len, dtype=np.float32)
+    n_early = rng.randint(5, 9)
+    max_early_s = max(0.006, min(0.045, (ir_len - 2) / float(sr)))
+    for _ in range(n_early):
+        delay_s = rng.uniform(0.005, max_early_s)
+        tap = max(1, min(ir_len - 1, int(round(delay_s * sr))))
+        sign = -1.0 if rng.random() < 0.5 else 1.0
+        amp = rng.uniform(0.45, 1.0) * math.exp(-delay_s / tau)
+        early[tap] += float(sign * amp)
+
+    # Short diffuse exponential tail starting after ~12 ms with gentle high-frequency room absorption.
+    t = np.arange(ir_len, dtype=np.float32) / float(sr)
+    env = np.exp(-t / float(tau)).astype(np.float32)
+    diffuse_start = min(ir_len - 1, int(round(0.012 * sr)))
+    fade_n = max(1, min(ir_len - diffuse_start, int(round(0.008 * sr))))
+    env[:diffuse_start] = 0.0
+    env[diffuse_start : diffuse_start + fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+
+    np_rng = np.random.default_rng(rng.randrange(1 << 31))
+    tail = np_rng.standard_normal(ir_len).astype(np.float32) * env
+    nyq = 0.5 * float(sr)
+    cutoff = min(0.90 * nyq, rng.uniform(3800.0, 6200.0))
+    if ir_len > 32 and cutoff / nyq > 0.05:
+        sos_lp = butter(2, cutoff / nyq, btype="lowpass", output="sos")
+        tail = sosfiltfilt(sos_lp, tail.astype(np.float64)).astype(np.float32) * env
+
+    early_norm = float(np.sqrt(np.sum(early * early)) + 1e-8)
+    tail_norm = float(np.sqrt(np.sum(tail * tail)) + 1e-8)
+    ir = 0.55 * (early / early_norm) + 0.45 * (tail / tail_norm)
+    ir[0] = 0.0
+    ir_norm = float(np.sqrt(np.sum(ir * ir)) + 1e-8)
+    ir = (ir / ir_norm).astype(np.float32)
+
+    wet = fftconvolve(wav.astype(np.float32), ir, mode="full")[:n].astype(np.float32)
+    out = (1.0 - wet_mix) * wav + wet_mix * wet
+
+    orig_rms = float(np.sqrt(np.mean(wav * wav)) + 1e-8)
+    new_rms = float(np.sqrt(np.mean(out * out)) + 1e-8)
+    if orig_rms > 1e-5 and new_rms > 1e-5:
+        ratio = max(0.80, min(1.20, orig_rms / new_rms))
+        out = out * ratio
+    return _soft_limit(out)
 
 
 def apply_turn_tone_shift(wav: np.ndarray, sr: int, rng: random.Random, mode: str = "random") -> np.ndarray:
-    """Apply tone/prosody/loudness/EQ shift to a speech turn while preserving exact sample length."""
+    """Apply vocal-tract/formant-preserving loudness, EQ, or room-reverb shift with exact sample length."""
     arr = np.nan_to_num(np.asarray(wav, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
     orig_len = arr.shape[0]
     if orig_len == 0:
@@ -173,12 +152,12 @@ def apply_turn_tone_shift(wav: np.ndarray, sr: int, rng: random.Random, mode: st
     chosen = mode
     if chosen == "random":
         roll = rng.random()
-        if roll < 0.22:
+        if roll < 0.25:
             chosen = "loudness"
-        elif roll < 0.44:
+        elif roll < 0.52:
             chosen = "spectral_tilt"
-        elif roll < 0.72:
-            chosen = "pitch_prosody"
+        elif roll < 0.77:
+            chosen = "room_reverb"
         else:
             chosen = "combo"
 
@@ -186,14 +165,18 @@ def apply_turn_tone_shift(wav: np.ndarray, sr: int, rng: random.Random, mode: st
         out = _apply_loudness_shift(arr, rng)
     elif chosen == "spectral_tilt":
         out = _apply_spectral_tilt(arr, sr, rng)
-    elif chosen == "pitch_prosody":
-        out = _apply_pitch_prosody(arr, sr, rng)
+    elif chosen == "room_reverb":
+        out = _apply_room_reverb(arr, sr, rng)
     elif chosen == "combo":
-        out = _apply_pitch_prosody(arr, sr, rng, min_semitones=1.5, max_semitones=2.7)
+        out = _apply_loudness_shift(arr, rng, min_abs_db=2.5)
         if rng.random() < 0.5:
-            out = _apply_spectral_tilt(out, sr, rng, max_db=6.0)
+            out = _apply_spectral_tilt(out, sr, rng, min_db=2.5, max_db=5.5)
         else:
-            out = _apply_loudness_shift(out, rng, min_abs_db=3.0)
+            out = _apply_room_reverb(out, sr, rng)
+    elif chosen == "pitch_prosody":
+        # Backward-compatible vocal-tract-preserving alias: gentle spectral tilt + loudness (zero formant warping).
+        out = _apply_spectral_tilt(arr, sr, rng, min_db=2.5, max_db=5.0)
+        out = _apply_loudness_shift(out, rng, min_abs_db=2.5, max_down_db=6.0, max_up_db=5.0)
     else:
         raise ValueError(f"Unsupported tone shift mode: {mode!r}")
 
@@ -233,10 +216,10 @@ def augment_clip_intra_speaker_turns(
     *,
     ensure_at_least_one: bool = False,
 ) -> np.ndarray:
-    """Shift tone/pitch/loudness/EQ on a subset of non-overlapping turns per speaker with 20ms cosine crossfade.
+    """Shift loudness/EQ/room-reverb on non-overlapping turns per speaker with 20ms cosine crossfade (formant-safe).
 
-    Preserves exact waveform length, timestamps, and speaker identities, and never shifts all turns of a speaker
-    identically so intra-speaker contrast is always retained.
+    Preserves exact waveform length, timestamps, biological vocal-tract formants, and speaker identities, and never
+    shifts all turns of a speaker identically so intra-speaker contrast is always retained.
     """
     out = np.nan_to_num(np.asarray(wav, dtype=np.float32).reshape(-1).copy(), nan=0.0, posinf=0.0, neginf=0.0)
     total_samples = out.shape[0]

@@ -86,11 +86,12 @@ def _synth_harmonic_voice(f0_hz: float, dur_sec: float, sr: int = TARGET_SR, amp
 
 def test_tone_augment_exact_length_finiteness_and_modes() -> None:
     rng = random.Random(101)
+    all_modes = ("loudness", "spectral_tilt", "room_reverb", "combo", "pitch_prosody", "random")
     for n_samples in (0, 40, 255, 16001, 40000):
         wav = _synth_harmonic_voice(150.0, n_samples / TARGET_SR, amp=0.95)[:n_samples]
         if wav.shape[0] < n_samples:
             wav = np.pad(wav, (0, n_samples - wav.shape[0]))
-        for mode in ("loudness", "spectral_tilt", "pitch_prosody", "combo", "random"):
+        for mode in all_modes:
             out = apply_turn_tone_shift(wav, TARGET_SR, rng, mode=mode)
             assert out.shape == (n_samples,), f"length drift in {mode}: {out.shape} != {(n_samples,)}"
             assert out.dtype == np.float32
@@ -98,14 +99,57 @@ def test_tone_augment_exact_length_finiteness_and_modes() -> None:
             if n_samples > 0:
                 assert float(np.max(np.abs(out))) <= 0.98 + 1e-6, f"peak > 0.98 in {mode}"
 
-    # Verify pitch_prosody measurably shifts F0 while keeping exact sample count.
-    voice_150 = _synth_harmonic_voice(150.0, 2.0, amp=0.35)
-    shifted_f0s = []
-    for s in range(12):
-        out = apply_turn_tone_shift(voice_150, TARGET_SR, random.Random(200 + s), mode="pitch_prosody")
-        assert out.shape == voice_150.shape
-        shifted_f0s.append(estimate_median_f0(out, TARGET_SR))
-    assert any(abs(f - 150.0) >= 10.0 for f in shifted_f0s), f"pitch_prosody failed to move F0: {shifted_f0s}"
+    # Verify ALL modes (including backward-compat pitch_prosody alias) preserve biological F0 & vocal-tract formants!
+    t = np.arange(2 * TARGET_SR, dtype=np.float32) / float(TARGET_SR)
+    voice_150 = _synth_harmonic_voice(150.0, 2.0, amp=0.25)
+    # Add 3 distinct formant-band spectral peaks (F1=600 Hz, F2=1650 Hz, F3=2700 Hz, all multiples of 150 Hz).
+    formant_sig = (
+        voice_150
+        + 0.12 * np.sin(2.0 * math.pi * 600.0 * t).astype(np.float32)
+        + 0.10 * np.sin(2.0 * math.pi * 1650.0 * t).astype(np.float32)
+        + 0.08 * np.sin(2.0 * math.pi * 2700.0 * t).astype(np.float32)
+    )
+    freqs = np.fft.rfftfreq(formant_sig.shape[0], d=1.0 / float(TARGET_SR))
+
+    for mode in all_modes:
+        for s in range(8):
+            out = apply_turn_tone_shift(formant_sig, TARGET_SR, random.Random(200 + s), mode=mode)
+            assert out.shape == formant_sig.shape
+            f0_out = estimate_median_f0(out, TARGET_SR)
+            assert abs(f0_out - 150.0) <= 3.5, f"{mode} warped F0: {f0_out} Hz != 150 Hz"
+            mag = np.abs(np.fft.rfft(out))
+            for f_hz in (600.0, 1650.0, 2700.0):
+                band = (freqs >= f_hz - 60.0) & (freqs <= f_hz + 60.0)
+                peak_f = float(freqs[band][int(np.argmax(mag[band]))])
+                assert abs(peak_f - f_hz) <= 5.0, f"{mode} warped formant {f_hz} Hz -> {peak_f} Hz"
+
+    # Verify each formant-preserving mode produces a genuine acoustic transformation (non-no-op) & determinism.
+    in_rms = float(np.sqrt(np.mean(formant_sig * formant_sig)))
+    loud_out = apply_turn_tone_shift(formant_sig, TARGET_SR, random.Random(301), mode="loudness")
+    loud_db = abs(20.0 * math.log10((float(np.sqrt(np.mean(loud_out * loud_out))) + 1e-8) / (in_rms + 1e-8)))
+    assert loud_db >= 2.5, f"loudness shift too small: {loud_db:.2f} dB"
+
+    tilt_out = apply_turn_tone_shift(formant_sig, TARGET_SR, random.Random(302), mode="spectral_tilt")
+    in_spec = np.abs(np.fft.rfft(formant_sig)) ** 2
+    out_spec = np.abs(np.fft.rfft(tilt_out)) ** 2
+    lo_mask = (freqs >= 100.0) & (freqs <= 700.0)
+    hi_mask = (freqs >= 1500.0) & (freqs <= 4000.0)
+    ratio_in = float(np.sum(in_spec[hi_mask]) / (np.sum(in_spec[lo_mask]) + 1e-12))
+    ratio_out = float(np.sum(out_spec[hi_mask]) / (np.sum(out_spec[lo_mask]) + 1e-12))
+    tilt_db = abs(10.0 * math.log10((ratio_out + 1e-12) / (ratio_in + 1e-12)))
+    assert tilt_db >= 2.0, f"spectral_tilt change too small: {tilt_db:.2f} dB"
+
+    # Room reverb must be deterministic and create a realistic reverberant decay tail after a short burst.
+    burst = np.zeros(TARGET_SR, dtype=np.float32)
+    burst[: int(0.1 * TARGET_SR)] = _synth_harmonic_voice(180.0, 0.1, amp=0.35)
+    rev_a = apply_turn_tone_shift(burst, TARGET_SR, random.Random(303), mode="room_reverb")
+    rev_b = apply_turn_tone_shift(burst, TARGET_SR, random.Random(303), mode="room_reverb")
+    assert np.array_equal(rev_a, rev_b), "room_reverb is not deterministic for identical RNG seed!"
+    tail_rms = float(np.sqrt(np.mean(rev_a[int(0.12 * TARGET_SR) : int(0.28 * TARGET_SR)] ** 2)))
+    assert tail_rms > 0.002, f"room_reverb produced negligible decay tail: {tail_rms}"
+
+    alias_out = apply_turn_tone_shift(formant_sig, TARGET_SR, random.Random(304), mode="pitch_prosody")
+    assert float(np.max(np.abs(alias_out - formant_sig))) > 0.02, "pitch_prosody alias was a no-op"
 
 
 def test_tone_augment_f0_estimator() -> None:
@@ -352,7 +396,7 @@ def test_v6_dataset_multiturn_and_close_f0() -> None:
         f0 = 105.0 + 2.0 * idx if idx < 10 else 210.0 + 2.0 * (idx - 10)
         utts = []
         for u_i in range(8):
-            dur = 1.6 + 0.25 * (u_i % 5)
+            dur = 2.0 + 0.55 * (u_i % 5)
             wav = _synth_harmonic_voice(f0, dur, amp=0.35)
             pcm = np.clip(wav * 32767.0, -32768.0, 32767.0).astype(np.int16)
             utts.append((pcm, sample_phrases[(idx + u_i) % len(sample_phrases)]))
@@ -375,37 +419,59 @@ def test_v6_dataset_multiturn_and_close_f0() -> None:
         assert 5 <= len(plan) <= 8
     assert close_hits >= 45, f"expected >=45% close-F0 pairings, got {close_hits}%"
 
-    # End-to-end synthesis across k=1..5!
+    # End-to-end v6.1 balanced compact (50% of k=2..5) + multi-turn (50% of k=2..5 + 100% of k=1) synthesis!
     k_counts = {1: 14, 2: 24, 3: 24, 4: 22, 5: 16}
     rows = synthesize_multiturn_tone_libri_rows(pool, k_counts, random.Random(2032), spk_f0=spk_f0)
     assert len(rows) == 100, f"Expected 100 rows, got {len(rows)}"
 
-    turns_per_spk_vals = []
-    k2plus_hard_f0 = 0
-    k2plus_total = 0
-    tone_shifted_clips = 0
+    compact_rows = []
+    multiturn_rows = []
+    k1_rows = []
+    k2plus_compact_by_k: dict[int, int] = {2: 0, 3: 0, 4: 0, 5: 0}
+    k2plus_multiturn_by_k: dict[int, int] = {2: 0, 3: 0, 4: 0, 5: 0}
     for row in rows:
         meta = json.loads(row["meta"])
         k = meta["num_speakers"]
         n_turns = len(meta["segments"])
-        turns_per_spk_vals.append(float(n_turns) / float(k))
-        assert meta["duration_sec"] <= 24.0 + 1e-6
+        style = meta["libri_style"]
         asst_txt = row["messages"][1]["content"]
         assert len(asst_txt) < 1250
         wav = decode_wav_bytes(row["audios"][0])
         assert float(np.max(np.abs(wav))) <= 0.93
-        if k >= 2:
-            k2plus_total += 1
-            if meta["hard_f0_pair"]:
-                k2plus_hard_f0 += 1
-        if meta["tone_shifted_turns"] > 0:
-            tone_shifted_clips += 1
 
-    avg_tps = float(np.mean(turns_per_spk_vals))
-    hard_rate = k2plus_hard_f0 / max(1, k2plus_total)
-    assert avg_tps >= 1.8, f"Expected avg turns/spk >= 1.8 across k=1..5, got {avg_tps:.3f}"
-    assert hard_rate >= 0.45, f"Expected close-F0 pair rate >= 45%, got {hard_rate:.3f}"
-    assert tone_shifted_clips >= 70, f"Expected most multi-turn clips to have tone-shifted turns, got {tone_shifted_clips}"
+        if k == 1:
+            k1_rows.append(meta)
+            assert style == "multiturn", "k=1 clips must always be multi-turn anti-split monologues!"
+            assert n_turns >= 3
+            assert 1 <= meta["tone_shifted_turns"] < n_turns
+            multiturn_rows.append(meta)
+        elif style == "compact":
+            compact_rows.append(meta)
+            k2plus_compact_by_k[k] += 1
+            assert n_turns == k, f"Compact clip must have 1 turn/spk: got {n_turns} turns for k={k}"
+            assert 5.0 <= meta["duration_sec"] <= 14.0 + 1e-6, f"Compact duration out of 5-14s: {meta['duration_sec']}"
+            assert meta["tone_shifted_turns"] == 0, "Compact clips must have 0% tone shift!"
+        else:
+            assert style == "multiturn"
+            multiturn_rows.append(meta)
+            k2plus_multiturn_by_k[k] += 1
+            assert n_turns > k, f"Multi-turn clip must have returning speakers: {n_turns} turns for k={k}"
+            assert meta["duration_sec"] <= 24.0 + 1e-6
+
+    # Verify exact 50% compact / 50% multi-turn split across every k in {2,3,4,5}, and 100% multi-turn for k=1.
+    assert len(k1_rows) == 14
+    assert len(compact_rows) == 43 and len(multiturn_rows) == 57
+    for k in (2, 3, 4, 5):
+        expected_half = k_counts[k] // 2
+        assert k2plus_compact_by_k[k] == expected_half, f"k={k} compact={k2plus_compact_by_k[k]} != {expected_half}"
+        assert k2plus_multiturn_by_k[k] == k_counts[k] - expected_half
+
+    mt_avg_tps = float(np.mean([len(m["segments"]) / float(m["num_speakers"]) for m in multiturn_rows]))
+    assert mt_avg_tps >= 2.0, f"Expected multi-turn avg turns/spk >= 2.0, got {mt_avg_tps:.3f}"
+    mt_shifted_rate = sum(1 for m in multiturn_rows if m["tone_shifted_turns"] > 0) / len(multiturn_rows)
+    assert mt_shifted_rate >= 0.55, f"Expected most multi-turn clips to have formant-safe shifts, got {mt_shifted_rate:.3f}"
+    compact_hard_rate = sum(1 for m in compact_rows if m["hard_f0_pair"]) / len(compact_rows)
+    assert compact_hard_rate <= 0.40, f"Compact clips should preserve natural distinct voices, got hard_f0={compact_hard_rate:.3f}"
 
     # Verify tag stripping syncs messages and meta['segments'].
     tagged_row = {

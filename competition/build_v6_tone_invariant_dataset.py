@@ -1,14 +1,18 @@
-"""Build v6 tone-invariant multi-turn speaker-disjoint training dataset (~31k rows, 28 zstd Parquet shards).
+"""Build v6.1 formant-preserving balanced compact + multi-turn speaker-disjoint dataset (~31k rows, 28 zstd shards).
 
 Streaming O(1)-RAM (<2 GB peak RAM) and staged-download (<18 GB peak disk) pipeline:
-1. 10,000 Real AMI SDM rows: adaptive non-cut windows (75% ov / 25% clean), 40% intra-speaker turn tone shifts,
-   stripped markup tags, strict zero overlap against AMI test speakers & meetings.
-2. 10,000 Real 4-Mic NOTSOFAR rows: word-exact timestamps, 40% intra-speaker turn tone shifts, stripped markup tags,
-   strict zero overlap against NOTSOFAR eval speakers & meetings.
-3. 10,000 Multi-Turn Tone-Invariant Hard LibriSpeech rows ({1:1400, 2:2400, 3:2400, 4:2200, 5:1600}) streamed across
+1. 10,000 Real AMI SDM rows: adaptive non-cut windows (75% ov / 25% clean), 35% formant-preserving turn-level
+   loudness/EQ/reverb shifts, stripped markup tags, strict zero overlap against AMI test speakers & meetings.
+2. 10,000 Real 4-Mic NOTSOFAR rows: word-exact timestamps, 35% formant-preserving turn-level loudness/EQ/reverb shifts,
+   stripped markup tags, strict zero overlap against NOTSOFAR eval speakers & meetings.
+3. 10,000 Balanced LibriSpeech rows ({1:1400, 2:2400, 3:2400, 4:2200, 5:1600}) streamed across
    train.clean.100 + train.clean.360 (10 evenly-spaced shards) + train.other.500 (10 evenly-spaced shards), verifying
-   zero overlap with test.clean & test.other speakers, 50% close-F0 (<=30 Hz) hard speaker pairing, multi-turn speaker
-   re-appearance (2-4x per speaker), and 60% pre-mix tone shifting on returning turns.
+   zero overlap with test.clean & test.other speakers:
+   - For k in {2,3,4,5}, 50% (--compact-libri-ratio) are compact k-turn overlapping mixtures (1 turn/spk, 5-14s,
+     matching clean-eval duration/turn distribution) with 0% tone shift and natural distinct voices (hard_f0_prob=0.15).
+   - The other 50% of k in {2,3,4,5} plus 100% of k=1 (1,400 multi-turn anti-split monologues) are multi-turn
+     returning-speaker mixtures (avg_turns_per_spk >= 2.0, hard_f0_prob=0.25, returning_tone_prob=0.45 using 100%
+     formant-preserving loudness/EQ/reverb shifts).
 4. 1,000 GSM8K general-retention rows.
 """
 
@@ -327,16 +331,25 @@ def iter_multiturn_tone_libri_rows(
     *,
     split_tag: str,
     spk_f0: dict[str, float] | None = None,
-    perturb_max: float = 0.05,
+    perturb_max: float = 0.0,
     max_clip_sec: float = 24.0,
     max_target_chars: int = 1250,
-    hard_f0_prob: float = 0.50,
-    returning_tone_prob: float = 0.60,
+    compact_libri_ratio: float = 0.50,
+    compact_hard_f0_prob: float = 0.15,
+    compact_min_sec: float = 5.0,
+    compact_max_sec: float = 14.0,
+    hard_f0_prob: float = 0.25,
+    returning_tone_prob: float = 0.45,
 ) -> Iterator[tuple[dict, dict]]:
-    """Yield multi-turn tone-invariant hard LibriSpeech rows one by one in O(1) RAM."""
+    """Yield balanced compact (1 turn/spk, 5-14s, 0% shift) + multi-turn formant-preserving LibriSpeech rows."""
     speakers = sorted(pool.keys())
     if spk_f0 is None:
         spk_f0 = compute_speaker_f0_map(pool, sr=TARGET_SR)
+
+    compact_ratio = max(0.0, min(1.0, float(compact_libri_ratio)))
+    compact_min_utt_by_k = {2: 2.8, 3: 2.1, 4: 1.6, 5: 1.4}
+    compact_max_utt_by_k = {2: 6.2, 3: 5.0, 4: 4.2, 5: 3.6}
+    compact_max_words_by_k = {2: 22, 3: 18, 4: 16, 5: 14}
 
     max_turn_dur_by_k = {1: 5.2, 2: 4.8, 3: 4.2, 4: 3.6, 5: 3.2}
     max_words_by_k = {1: 20, 2: 18, 3: 16, 4: 14, 5: 13}
@@ -345,6 +358,143 @@ def iter_multiturn_tone_libri_rows(
     for k, count in sorted(k_counts.items()):
         if count <= 0 or len(speakers) < k:
             continue
+
+        compact_target = 0 if k == 1 else int(round(count * compact_ratio))
+        multiturn_target = count - compact_target
+
+        # Phase A: Compact k-turn overlapping mixtures (1 turn/spk, 5-14s, 0% tone shift, natural distinct voices).
+        if compact_target > 0:
+            c_min_utt = compact_min_utt_by_k.get(k, 1.4)
+            c_max_utt = compact_max_utt_by_k.get(k, 3.6)
+            c_max_words = compact_max_words_by_k.get(k, 14)
+            c_max_sim = 2 if k <= 4 else 3
+            made_compact = 0
+            c_attempts = 0
+            c_max_attempts = max(compact_target * 12, 120)
+            while made_compact < compact_target and c_attempts < c_max_attempts:
+                c_attempts += 1
+                chosen, is_hard_f0, f0_span = sample_speakers_with_f0(
+                    speakers, spk_f0, k, rng, hard_f0_prob=compact_hard_f0_prob, f0_tol_hz=30.0
+                )
+                raw_compact: list[tuple[str, np.ndarray, str, float, float]] = []
+                prev_start = 0.0
+                prev_end = 0.0
+                overflow = False
+
+                for t_idx, spk in enumerate(chosen):
+                    utts = pool[spk]
+                    eligible_idxs = [
+                        i
+                        for i, (w, txt) in enumerate(utts)
+                        if c_min_utt <= (w.shape[0] / TARGET_SR) <= c_max_utt and len(txt.split()) <= c_max_words
+                    ]
+                    if not eligible_idxs:
+                        eligible_idxs = [
+                            i for i, (w, _txt) in enumerate(utts) if (w.shape[0] / TARGET_SR) <= c_max_utt + 0.8
+                        ]
+                    if not eligible_idxs:
+                        sorted_short = sorted(range(len(utts)), key=lambda i: utts[i][0].shape[0])
+                        eligible_idxs = sorted_short[: max(1, min(4, len(sorted_short)))]
+
+                    wav_raw, txt = utts[rng.choice(eligible_idxs)]
+                    wav = _as_float32_wav(wav_raw)
+                    rms = float(np.sqrt(np.mean(wav * wav)) + 1e-8)
+                    gain = 0.08 * (10.0 ** (rng.uniform(-3.5, 3.5) / 20.0))
+                    wav = wav * (gain / rms)
+
+                    dur = wav.shape[0] / TARGET_SR
+                    if t_idx == 0:
+                        start = rng.uniform(0.05, 0.35)
+                    else:
+                        do_overlap = rng.random() < 0.78
+                        if do_overlap:
+                            ov = rng.uniform(0.60, min(2.40, max(0.70, (prev_end - prev_start) * 0.65)))
+                            start = max(prev_start + 0.40, prev_end - ov)
+                        else:
+                            start = prev_end + rng.uniform(0.10, 0.45)
+
+                    while sum(1 for t in raw_compact if t[3] <= start < t[4]) >= c_max_sim:
+                        earliest = min(t[4] for t in raw_compact if t[3] <= start < t[4])
+                        start = earliest + 0.12
+
+                    end = start + dur
+                    if end + 0.25 > compact_max_sec:
+                        overflow = True
+                        break
+                    raw_compact.append((spk, wav, txt, start, end))
+                    prev_start, prev_end = start, end
+
+                if overflow or len(raw_compact) != k:
+                    continue
+
+                total_sec = max(t[4] for t in raw_compact) + 0.25
+                if total_sec > compact_max_sec:
+                    continue
+                if total_sec < compact_min_sec and c_attempts < (c_max_attempts * 3) // 4:
+                    continue
+
+                total_samples = int(round(total_sec * TARGET_SR))
+                mix = np.zeros(total_samples, dtype=np.float32)
+                segs = []
+                for spk, wav, txt, t0, t1 in raw_compact:
+                    s0 = int(round(t0 * TARGET_SR))
+                    s1 = min(total_samples, s0 + wav.shape[0])
+                    mix[s0:s1] += wav[: s1 - s0]
+                    segs.append({"speaker": spk, "start": round(t0, 2), "end": round(t1, 2), "text": txt})
+
+                peak = float(np.max(np.abs(mix)) + 1e-8)
+                if peak > 0.92:
+                    mix = mix * (0.92 / peak)
+
+                target_text, _spk_map, norm_segs = format_segments(segs)
+                if (
+                    len(norm_segs) != k
+                    or len({s["speaker"] for s in norm_segs}) != k
+                    or len(target_text) >= max_target_chars
+                ):
+                    continue
+
+                dur_sec = round(total_samples / TARGET_SR, 2)
+                row = {
+                    "messages": [
+                        {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": BASE_PROMPT}]},
+                        {"role": "assistant", "content": target_text},
+                    ],
+                    "audios": [encode_pcm16_wav(mix)],
+                    "meta": json.dumps(
+                        {
+                            "source": f"libri_{k}spk",
+                            "split": split_tag,
+                            "libri_style": "compact",
+                            "meeting_id": f"libri_v61_{split_tag}_compact_k{k}_{made_compact:05d}",
+                            "win_start": 0.0,
+                            "duration_sec": dur_sec,
+                            "num_speakers": k,
+                            "num_turns": len(norm_segs),
+                            "num_overlaps": count_overlaps(norm_segs),
+                            "hard_f0_pair": bool(is_hard_f0),
+                            "f0_span_hz": round(f0_span, 1),
+                            "tone_shifted_turns": 0,
+                            "carryover": False,
+                            "segments": norm_segs,
+                        }
+                    ),
+                }
+                stats = {
+                    "k": k,
+                    "turns": len(norm_segs),
+                    "style": "compact",
+                    "duration_sec": dur_sec,
+                    "hard_f0_pair": bool(is_hard_f0),
+                    "tone_shifted": False,
+                }
+                yield row, stats
+                made_compact += 1
+
+        # Phase B: Multi-turn returning-speaker mixtures (100% of k=1 + remaining 50% of k=2..5).
+        if multiturn_target <= 0:
+            continue
+
         max_turn_dur = max_turn_dur_by_k.get(k, 3.2)
         max_words = max_words_by_k.get(k, 13)
         min_turns = min_turns_by_k.get(k, k + 2)
@@ -352,16 +502,21 @@ def iter_multiturn_tone_libri_rows(
 
         made = 0
         attempts = 0
-        max_attempts = max(count * 8, 100)
-        while made < count and attempts < max_attempts:
+        max_attempts = max(multiturn_target * 8, 100)
+        while made < multiturn_target and attempts < max_attempts:
             attempts += 1
             chosen, is_hard_f0, f0_span = sample_speakers_with_f0(
                 speakers, spk_f0, k, rng, hard_f0_prob=hard_f0_prob, f0_tol_hz=30.0
             )
             turn_plan = build_multiturn_plan(chosen, rng)
 
-            # Assign a baseline RMS level per speaker so loudness shifts create true intra-speaker variation.
+            # Assign a baseline RMS (and optional speaker-constant speed) so intra-speaker formants never drift.
             spk_base_rms = {s: 0.08 * (10.0 ** (rng.uniform(-2.5, 2.5) / 20.0)) for s in chosen}
+            spk_speed = (
+                {s: rng.uniform(1.0 - perturb_max, 1.0 + perturb_max) for s in chosen}
+                if perturb_max > 0.0
+                else {}
+            )
 
             raw_turns: list[tuple[str, np.ndarray, str, float, float, bool]] = []
             last_end_by_spk: dict[str, float] = {}
@@ -393,20 +548,16 @@ def iter_multiturn_tone_libri_rows(
                 used_utt_idx[spk].add(pick_i)
                 wav_raw, txt = utts[pick_i]
                 wav = _as_float32_wav(wav_raw)
-                if perturb_max > 0.0:
-                    wav = speed_perturb_1d(wav, rng.uniform(1.0 - perturb_max, 1.0 + perturb_max))
+                if spk in spk_speed:
+                    wav = speed_perturb_1d(wav, spk_speed[spk])
 
-                # Normalize to speaker baseline RMS BEFORE applying tone shift so loudness shifts persist in the mix!
+                # Normalize to speaker baseline RMS BEFORE applying formant-preserving shift so loudness persists.
                 rms = float(np.sqrt(np.mean(wav * wav)) + 1e-8)
                 wav = wav * (spk_base_rms[spk] / rms)
 
                 turn_occ = seen_count_by_spk[spk]
                 did_tone_shift = False
-                if k == 1:
-                    if turn_occ >= 1 and rng.random() < 0.55:
-                        wav = apply_turn_tone_shift(wav, TARGET_SR, rng, mode="random")
-                        did_tone_shift = True
-                elif turn_occ >= 1 and rng.random() < returning_tone_prob:
+                if turn_occ >= 1 and rng.random() < returning_tone_prob:
                     wav = apply_turn_tone_shift(wav, TARGET_SR, rng, mode="random")
                     did_tone_shift = True
 
@@ -455,7 +606,7 @@ def iter_multiturn_tone_libri_rows(
             if k >= 3 and repeating_spks < 2:
                 continue
 
-            # On k=1 clips, ensure at least 1 shifted turn (and never all turns shifted) for strong contrast.
+            # On k=1 clips, ensure at least 1 shifted turn (turn 0 stays unshifted anchor) for strong contrast.
             if k == 1 and not any(t[5] for t in raw_turns) and len(raw_turns) >= 3:
                 idx_s = rng.randrange(1, len(raw_turns))
                 spk_i, wav_i, txt_i, s_i, e_i, _ = raw_turns[idx_s]
@@ -482,6 +633,7 @@ def iter_multiturn_tone_libri_rows(
                 continue
 
             n_shifted_turns = sum(1 for t in raw_turns if t[5])
+            dur_sec = round(total_samples / TARGET_SR, 2)
             row = {
                 "messages": [
                     {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": BASE_PROMPT}]},
@@ -492,9 +644,10 @@ def iter_multiturn_tone_libri_rows(
                     {
                         "source": f"libri_{k}spk",
                         "split": split_tag,
-                        "meeting_id": f"libri_v6_{split_tag}_k{k}_{made:05d}",
+                        "libri_style": "multiturn",
+                        "meeting_id": f"libri_v61_{split_tag}_multiturn_k{k}_{made:05d}",
                         "win_start": 0.0,
-                        "duration_sec": round(total_samples / TARGET_SR, 2),
+                        "duration_sec": dur_sec,
                         "num_speakers": len({s["speaker"] for s in norm_segs}),
                         "num_turns": len(norm_segs),
                         "num_overlaps": count_overlaps(norm_segs),
@@ -509,6 +662,8 @@ def iter_multiturn_tone_libri_rows(
             stats = {
                 "k": k,
                 "turns": len(norm_segs),
+                "style": "multiturn",
+                "duration_sec": dur_sec,
                 "hard_f0_pair": bool(is_hard_f0),
                 "tone_shifted": n_shifted_turns > 0,
             }
@@ -521,15 +676,19 @@ def synthesize_multiturn_tone_libri_rows(
     k_counts: dict[int, int],
     rng: random.Random,
     *,
-    split_tag: str = "train_v6_tone",
+    split_tag: str = "train_v61_tone",
     spk_f0: dict[str, float] | None = None,
-    perturb_max: float = 0.05,
+    perturb_max: float = 0.0,
     max_clip_sec: float = 24.0,
     max_target_chars: int = 1250,
-    hard_f0_prob: float = 0.50,
-    returning_tone_prob: float = 0.60,
+    compact_libri_ratio: float = 0.50,
+    compact_hard_f0_prob: float = 0.15,
+    compact_min_sec: float = 5.0,
+    compact_max_sec: float = 14.0,
+    hard_f0_prob: float = 0.25,
+    returning_tone_prob: float = 0.45,
 ) -> list[dict]:
-    """Collect synthesized multi-turn tone-invariant LibriSpeech rows into a list."""
+    """Collect synthesized balanced compact + multi-turn formant-preserving LibriSpeech rows into a list."""
     return [
         row
         for row, _st in iter_multiturn_tone_libri_rows(
@@ -541,6 +700,10 @@ def synthesize_multiturn_tone_libri_rows(
             perturb_max=perturb_max,
             max_clip_sec=max_clip_sec,
             max_target_chars=max_target_chars,
+            compact_libri_ratio=compact_libri_ratio,
+            compact_hard_f0_prob=compact_hard_f0_prob,
+            compact_min_sec=compact_min_sec,
+            compact_max_sec=compact_max_sec,
             hard_f0_prob=hard_f0_prob,
             returning_tone_prob=returning_tone_prob,
         )
@@ -559,11 +722,11 @@ def stream_adaptive_noncut_ami_v6(
     max_win_sec: float = 22.0,
     min_step_sec: float = 4.5,
     carryover_prob: float = 0.35,
-    tone_aug_prob: float = 0.40,
+    tone_aug_prob: float = 0.35,
     strip_tags: bool = True,
     rng: random.Random,
 ) -> dict:
-    """Stream 75% overlap / 25% clean adaptive non-cut AMI SDM clips with 40% intra-speaker tone shifts."""
+    """Stream 75% overlap / 25% clean adaptive non-cut AMI SDM clips with 35% formant-preserving turn shifts."""
     asr_by_meeting = load_ami_asr_by_meeting(asr_dir, "train")
     diar_files = sorted(glob.glob(str(diar_dir / "train-*.parquet")))
     rng.shuffle(diar_files)
@@ -747,11 +910,11 @@ def stream_word_exact_notsofar_v6(
     stride_sec: float = 6.0,
     carryover_prob: float = 0.35,
     max_mics: int = 4,
-    tone_aug_prob: float = 0.40,
+    tone_aug_prob: float = 0.35,
     strip_tags: bool = True,
     rng: random.Random,
 ) -> dict:
-    """Stream 4-mic word-exact NOTSOFAR clips with 40% intra-speaker turn tone shifts and stripped tags."""
+    """Stream 4-mic word-exact NOTSOFAR clips with 35% formant-preserving turn shifts and stripped tags."""
     gt_files = sorted(glob.glob(str(root / "**" / "gt_transcription.json"), recursive=True))
     rng.shuffle(gt_files)
 
@@ -957,7 +1120,13 @@ def main():
     parser.add_argument("--libri-clean360-shards", type=int, default=10)
     parser.add_argument("--libri-other500-shards", type=int, default=10)
     parser.add_argument("--num-shards", type=int, default=28)
-    parser.add_argument("--tone-aug-prob", type=float, default=0.40)
+    parser.add_argument("--tone-aug-prob", type=float, default=0.35)
+    parser.add_argument(
+        "--compact-libri-ratio",
+        type=float,
+        default=0.50,
+        help="Fraction of k=2..5 LibriSpeech clips built as compact 1-turn/spk (5-14s, 0%% shift) overlapping mixtures.",
+    )
     parser.add_argument("--strip-tags", action="store_true", default=True)
     parser.add_argument("--no-strip-tags", dest="strip_tags", action="store_false")
     parser.add_argument(
@@ -1085,7 +1254,47 @@ def main():
     libri_hard_f0_hits = 0
     libri_k2plus_rows = 0
     libri_tone_shifted_rows = 0
+    libri_compact_rows = 0
+    libri_compact_dur_sum = 0.0
+    libri_compact_hard_f0_hits = 0
+    libri_compact_tone_shifted = 0
+    libri_multiturn_rows = 0
+    libri_multiturn_tps_sum = 0.0
+    libri_multiturn_k2plus_rows = 0
+    libri_multiturn_hard_f0_hits = 0
+    libri_multiturn_tone_shifted = 0
     libri_by_subset: dict[str, dict] = {}
+
+    def _record_libri_stat(st: dict) -> None:
+        nonlocal libri_total_written, libri_turns_per_spk_sum, libri_hard_f0_hits, libri_k2plus_rows
+        nonlocal libri_tone_shifted_rows, libri_compact_rows, libri_compact_dur_sum, libri_compact_hard_f0_hits
+        nonlocal libri_compact_tone_shifted, libri_multiturn_rows, libri_multiturn_tps_sum
+        nonlocal libri_multiturn_k2plus_rows, libri_multiturn_hard_f0_hits, libri_multiturn_tone_shifted
+        libri_total_written += 1
+        tps = float(st["turns"]) / float(st["k"])
+        libri_turns_per_spk_sum += tps
+        if st["k"] >= 2:
+            libri_k2plus_rows += 1
+            if st["hard_f0_pair"]:
+                libri_hard_f0_hits += 1
+        if st["tone_shifted"]:
+            libri_tone_shifted_rows += 1
+        if st["style"] == "compact":
+            libri_compact_rows += 1
+            libri_compact_dur_sum += float(st["duration_sec"])
+            if st["hard_f0_pair"]:
+                libri_compact_hard_f0_hits += 1
+            if st["tone_shifted"]:
+                libri_compact_tone_shifted += 1
+        else:
+            libri_multiturn_rows += 1
+            libri_multiturn_tps_sum += tps
+            if st["k"] >= 2:
+                libri_multiturn_k2plus_rows += 1
+                if st["hard_f0_pair"]:
+                    libri_multiturn_hard_f0_hits += 1
+            if st["tone_shifted"]:
+                libri_multiturn_tone_shifted += 1
 
     if args.stage_downloads:
         repo_files = HfApi().list_repo_files("openslr/librispeech_asr", repo_type="dataset")
@@ -1124,19 +1333,13 @@ def main():
                 pool,
                 sub_k_counts,
                 rng,
-                split_tag=f"v6_{sub_name.replace('.', '_')}",
+                split_tag=f"v61_{sub_name.replace('.', '_')}",
                 spk_f0=spk_f0,
+                compact_libri_ratio=args.compact_libri_ratio,
             ):
                 if streamer.add(row, strip_tags=args.strip_tags):
                     sub_written += 1
-                    libri_total_written += 1
-                    libri_turns_per_spk_sum += float(st["turns"]) / float(st["k"])
-                    if st["k"] >= 2:
-                        libri_k2plus_rows += 1
-                        if st["hard_f0_pair"]:
-                            libri_hard_f0_hits += 1
-                    if st["tone_shifted"]:
-                        libri_tone_shifted_rows += 1
+                    _record_libri_stat(st)
             libri_by_subset[sub_name] = {"shards": len(shard_paths), "speakers": len(pool), "rows": sub_written}
             sys.stdout.write(f"STREAMED_LIBRI_SUBSET_OK {sub_name} {json.dumps(libri_by_subset[sub_name])}\n")
             sys.stdout.flush()
@@ -1158,18 +1361,12 @@ def main():
             pool,
             DEFAULT_LIBRI_K_COUNTS,
             rng,
-            split_tag="v6_local",
+            split_tag="v61_local",
             spk_f0=spk_f0,
+            compact_libri_ratio=args.compact_libri_ratio,
         ):
             if streamer.add(row, strip_tags=args.strip_tags):
-                libri_total_written += 1
-                libri_turns_per_spk_sum += float(st["turns"]) / float(st["k"])
-                if st["k"] >= 2:
-                    libri_k2plus_rows += 1
-                    if st["hard_f0_pair"]:
-                        libri_hard_f0_hits += 1
-                if st["tone_shifted"]:
-                    libri_tone_shifted_rows += 1
+                _record_libri_stat(st)
         del pool, spk_f0
         gc.collect()
 
@@ -1187,13 +1384,23 @@ def main():
 
     libri_stats = {
         "rows": libri_total_written,
+        "compact_rows": libri_compact_rows,
+        "multiturn_rows": libri_multiturn_rows,
+        "compact_k2plus_ratio": round(libri_compact_rows / max(1, libri_k2plus_rows), 3),
         "unique_speakers": len(libri_unique_spks),
         "avg_turns_per_spk": round(libri_turns_per_spk_sum / max(1, libri_total_written), 3),
+        "compact_avg_dur_sec": round(libri_compact_dur_sum / max(1, libri_compact_rows), 2),
+        "compact_close_f0_rate": round(libri_compact_hard_f0_hits / max(1, libri_compact_rows), 3),
+        "compact_tone_shifted_rate": round(libri_compact_tone_shifted / max(1, libri_compact_rows), 3),
+        "multiturn_avg_turns_per_spk": round(libri_multiturn_tps_sum / max(1, libri_multiturn_rows), 3),
+        "multiturn_close_f0_rate": round(libri_multiturn_hard_f0_hits / max(1, libri_multiturn_k2plus_rows), 3),
+        "multiturn_tone_shifted_rate": round(libri_multiturn_tone_shifted / max(1, libri_multiturn_rows), 3),
         "close_f0_pair_rate": round(libri_hard_f0_hits / max(1, libri_k2plus_rows), 3),
         "tone_shifted_clip_rate": round(libri_tone_shifted_rows / max(1, libri_total_written), 3),
         "by_subset": libri_by_subset,
     }
     summary = {
+        "dataset_version": "v6.1_formant_preserving",
         "train_rows": total_written,
         "train_ami": ami_stats,
         "train_notsofar": ns_stats,
@@ -1202,6 +1409,7 @@ def main():
         "num_shards": args.num_shards,
         "strip_tags": args.strip_tags,
         "tone_aug_prob": args.tone_aug_prob,
+        "compact_libri_ratio": args.compact_libri_ratio,
         "speaker_overlap_check": "PASS_ZERO_LEAK",
     }
     args.out_dir.mkdir(parents=True, exist_ok=True)
