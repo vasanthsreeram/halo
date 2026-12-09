@@ -408,6 +408,16 @@ def _write_decoded_samples(
     logger.info(f"Wrote {num_examples} decoded sample(s) to {out_path}")
 
 
+def _summarize_binary_fields(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, dict):
+        return {k: _summarize_binary_fields(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_summarize_binary_fields(v) for v in value]
+    return value
+
+
 def log_dataset_examples(
     datasets: dict[str, Any],
     num_examples: int = 1,
@@ -444,7 +454,7 @@ def log_dataset_examples(
         if log_examples:
             logger.info(header)
             for i in range(n):
-                logger.info(split_dataset[i])
+                logger.info(_summarize_binary_fields(split_dataset[i]))
 
         if write_samples and tokenizer is not None and output_dir is not None:
             _write_decoded_samples(
