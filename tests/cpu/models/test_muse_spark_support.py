@@ -34,7 +34,7 @@ from trl.trainer.utils import selective_log_softmax
 
 from halo.data.chat_render import tokenize_training_conversation
 from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels, resolve_span_bounds
-from halo.data.conversation import reject_unsupported_media_parts
+from halo.data.conversation import reject_audio_content, reject_image_content, reject_unsupported_media_parts
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
@@ -818,8 +818,18 @@ def test_an_audio_part_is_refused_by_name():
     conversation = [
         {"role": "user", "content": [{"type": "audio", "audio": "clip.wav"}, {"type": "text", "text": "?"}]}
     ]
-    with pytest.raises(ValueError, match=r"carries \['audio'\] content parts"):
-        reject_unsupported_media_parts(conversation, "This row")
+    with pytest.raises(ValueError, match=r"carries an 'audio' content part"):
+        reject_audio_content(conversation, "This row")
+    with pytest.raises(ValueError, match=r"carries an audio content part.*TEXT pipeline"):
+        reject_image_content(conversation, "This row")
+    unsupported = [
+        {
+            "role": "user",
+            "content": [{"type": "audio_url", "audio_url": {"url": "clip.wav"}}, {"type": "text", "text": "?"}],
+        }
+    ]
+    with pytest.raises(ValueError, match=r"carries \['audio_url'\] content parts"):
+        reject_unsupported_media_parts(unsupported, "This row")
 
 
 def _model_config() -> SimpleNamespace:

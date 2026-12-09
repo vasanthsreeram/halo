@@ -371,13 +371,13 @@ def test_the_preference_maps_hand_their_renders_the_level_column(monkeypatch, tm
 
 
 def _stub_process_vlm(conversation, system_prompt=None, model_supports_system_role=True):
-    return list(conversation), []
+    return list(conversation), [], []
 
 
 @pytest.fixture
 def _passthrough_vlm_conversation(monkeypatch):
-    """Swap the image extractor for a passthrough, so these row-shape tests need no real PIL payloads."""
-    monkeypatch.setattr(vlm_rows, "extract_conversation_images", _stub_process_vlm)
+    """Swap the media extractor for a passthrough, so these row-shape tests need no real media payloads."""
+    monkeypatch.setattr(vlm_rows, "extract_conversation_media", _stub_process_vlm)
 
 
 def test_vlm_processor_emits_tools_json_when_field_set(_passthrough_vlm_conversation):
