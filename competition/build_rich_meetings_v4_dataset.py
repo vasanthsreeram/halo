@@ -101,8 +101,8 @@ def extract_adaptive_noncut_ami_windows(
             wav = decode_flac_or_wav_bytes(raw_bytes)
             total_sec = wav.shape[0] / TARGET_SR
 
-            def is_cut(t: float) -> bool:
-                return any(u["start"] < t - 0.25 and u["end"] > t + 0.30 for u in utts)
+            def is_cut(t: float, cur_utts: list[dict] = utts) -> bool:
+                return any(u["start"] < t - 0.25 and u["end"] > t + 0.30 for u in cur_utts)
 
             # Candidate clean boundary timestamps (utterance starts - 0.1s and ends + 0.1s that cut no utterance)
             clean_starts = sorted({max(0.0, round(u["start"] - 0.10, 2)) for u in utts if not is_cut(max(0.0, u["start"] - 0.10))})

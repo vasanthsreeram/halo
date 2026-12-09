@@ -28,7 +28,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, hf_hub_download
 from peft import LoraConfig, PeftModel, get_peft_model
 from scipy.optimize import linear_sum_assignment
 from transformers import AutoModelForMultimodalLM, AutoProcessor
@@ -194,8 +194,6 @@ def load_base_with_sft_and_rl_lora(
             is_adapter = _is_peft_adapter(sft_adapter)
             if not is_adapter:
                 try:
-                    from huggingface_hub import hf_hub_download
-
                     hf_hub_download(repo_id=sft_adapter, filename="adapter_config.json", repo_type="model")
                     is_adapter = True
                 except Exception:

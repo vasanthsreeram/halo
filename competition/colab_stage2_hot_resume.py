@@ -5,19 +5,18 @@ TRUE zero-break full-state checkpointing (full weights + optimizer + scheduler +
 """
 
 import argparse
+import contextlib
 import json
-import math
-import os
 import random
 import re
 import sys
-import time
 from pathlib import Path
 
 import bitsandbytes as bnb
 import numpy as np
 import torch
 from datasets import load_dataset
+from peft import PeftModel
 from transformers import AutoModelForMultimodalLM, AutoProcessor, Trainer, TrainingArguments
 
 sys.path.insert(0, "/content/halo-work")
@@ -91,10 +90,8 @@ def find_latest_hf_checkpoint(out_dir: Path) -> str | None:
     ckpts = []
     for p in out_dir.glob("checkpoint-*"):
         if p.is_dir() and (p / "trainer_state.json").is_file() and (p / "optimizer.pt").is_file():
-            try:
+            with contextlib.suppress(ValueError):
                 ckpts.append((int(p.name.split("-")[-1]), p))
-            except ValueError:
-                pass
     if not ckpts:
         return None
     ckpts.sort(key=lambda x: x[0])
@@ -149,19 +146,18 @@ def main():
     curated_ds = raw_ds.select(selected_idx)
     split_ds = curated_ds.train_test_split(test_size=0.025, seed=args.seed)
     tr_ds, ev_ds = split_ds["train"], split_ds["test"]
-    print(
+    sys.stdout.write(
         f"CURATED_HARD_STAGE2 train={len(tr_ds)} eval={len(ev_ds)} "
         f"(real={len(real_idx)} libri_hard={min(len(libri_hard_idx), args.hard_libri_cap)} "
-        f"libri_easy={min(len(libri_easy_idx), 400)} gsm8k={len(gsm_idx)} strip_tags={args.strip_tags})",
-        flush=True,
+        f"libri_easy={min(len(libri_easy_idx), 400)} gsm8k={len(gsm_idx)} strip_tags={args.strip_tags})\n"
     )
+    sys.stdout.flush()
 
     attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
     init_p = Path(args.init_model)
     if init_p.exists() and (init_p / "adapter_config.json").is_file():
-        from peft import PeftModel
-
-        print(f"MERGING_LOCAL_PEFT_ADAPTER base={args.base_model} adapter={args.init_model}", flush=True)
+        sys.stdout.write(f"MERGING_LOCAL_PEFT_ADAPTER base={args.base_model} adapter={args.init_model}\n")
+        sys.stdout.flush()
         base_m = AutoModelForMultimodalLM.from_pretrained(
             args.base_model,
             dtype=torch.bfloat16,
@@ -196,11 +192,11 @@ def main():
         else:
             (llm_nodecay if is_no_decay else llm_decay).append(param)
 
-    print(
+    sys.stdout.write(
         f"FULL_FT_PARAMS trainable={trainable_n/1e6:.1f}M / {total_n/1e6:.1f}M "
-        f"({100.0*trainable_n/total_n:.2f}%) audio_lr={args.audio_lr} llm_lr={args.llm_lr}",
-        flush=True,
+        f"({100.0*trainable_n/total_n:.2f}%) audio_lr={args.audio_lr} llm_lr={args.llm_lr}\n"
     )
+    sys.stdout.flush()
 
     # bitsandbytes AdamW8bit (2 B/param -> ~29 GB static / 96 GB Blackwell -> bs=6 ga=3 gc=False fits with ~24 GB headroom!)
     optimizer = bnb.optim.AdamW8bit(
@@ -310,7 +306,10 @@ def main():
             sb = sanity_collator([tr_ds[probe_i]])
             n_aud_toks = int((sb["input_ids"][0] == 258881).sum().item())
             feat_shape = tuple(sb["input_features"].shape) if "input_features" in sb else None
-            print(f"AUDIO_SANITY_PASS seq_len={sb['input_ids'].shape[1]} audio_tokens={n_aud_toks} input_features={feat_shape}", flush=True)
+            sys.stdout.write(
+                f"AUDIO_SANITY_PASS seq_len={sb['input_ids'].shape[1]} audio_tokens={n_aud_toks} input_features={feat_shape}\n"
+            )
+            sys.stdout.flush()
             assert n_aud_toks >= 50, f"AUDIO TRUNCATION BUG DETECTED: only {n_aud_toks} audio tokens!"
             break
 
@@ -325,13 +324,15 @@ def main():
 
     resume_ckpt = find_latest_hf_checkpoint(args.out_dir)
     if resume_ckpt:
-        print(f"HOT_RESUME_EXACT_FROM {resume_ckpt}", flush=True)
+        sys.stdout.write(f"HOT_RESUME_EXACT_FROM {resume_ckpt}\n")
+        sys.stdout.flush()
     trainer.train(resume_from_checkpoint=resume_ckpt)
 
     final_dir = args.out_dir / "final_model"
     model.save_pretrained(final_dir, safe_serialization=True)
     processor.save_pretrained(final_dir)
-    print(f"STAGE2_AUG_FFT_COMPLETE saved={final_dir}", flush=True)
+    sys.stdout.write(f"STAGE2_AUG_FFT_COMPLETE saved={final_dir}\n")
+    sys.stdout.flush()
 
 
 if __name__ == "__main__":
