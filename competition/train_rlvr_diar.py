@@ -173,7 +173,7 @@ def main():
 
         model.eval()
         model.config.use_cache = True
-        with torch.inference_mode():
+        with torch.no_grad():
             gen_out = model.generate(
                 **gen_inputs,
                 max_new_tokens=args.max_new_tokens,
@@ -184,7 +184,7 @@ def main():
                 eos_token_id=eos_ids,
             )
 
-        comp_ids = gen_out[:, prompt_len:]
+        comp_ids = gen_out[:, prompt_len:].clone()
         rewards = []
         stats_list = []
         for i in range(g):
