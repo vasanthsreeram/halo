@@ -158,6 +158,7 @@ def _run_batched_inference(
             audio=audios[start:end],
             return_tensors="pt",
             padding=True,
+            truncation=False,
             add_special_tokens=False,
         )
         inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
