@@ -655,6 +655,7 @@ def _sync_to_hub(api: HfApi | None, hub_repo: str, subdir: str, ckpt_dir: Path, 
             path_in_repo=f"{subdir}/latest",
             repo_id=hub_repo,
             repo_type="model",
+            ignore_patterns=["resume_state.pt", "optimizer.pt", "scheduler.pt"],
             commit_message=f"Sync RLVR checkpoint {ckpt_dir.name}",
         )
         sys.stdout.write(f"HUB_SYNC_OK repo={hub_repo} path={subdir}/latest ({ckpt_dir.name})\n")
