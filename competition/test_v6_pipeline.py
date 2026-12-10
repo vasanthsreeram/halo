@@ -57,15 +57,21 @@ from competition.train_rlvr_diar import (  # noqa: E402
     GreedyAnchorMixedLogitsProcessor,
     MaskedPLEAdapter,
     _build_curriculum_pool,
+    _build_micro_sft_pools,
+    _build_trainable_optim,
     _generate_completions_oom_safe,
     _repeat_batch,
+    _sample_micro_sft_schedule,
     attach_ple_adapter,
     build_completion_mask,
+    build_completion_only_labels,
     collect_ple_active_ids,
+    compute_completion_ce_loss,
     compute_grpo_ppo_loss,
     compute_mcar_reward,
     format_step_log,
     make_greedy_anchor_processor_factory,
+    merge_and_reattach_adapters,
     per_token_logprobs,
     score_rollouts_parallel,
 )
@@ -1430,6 +1436,262 @@ def test_ppo_epoch0_old_lp_detach_parity() -> None:
     assert max_oom_w_err < 1e-5, f"OOM-recovered post-2-epoch weight max_abs_err={max_oom_w_err}"
 
 
+def test_micro_sft_completion_masking_and_merge_kl_reset() -> None:
+    # 1. Verify balanced Micro-SFT sampling pool (35/30/18/12/5) and strict pure-GSM8K micro-batch isolation.
+    fake_rows: list[dict] = []
+    source_counts = [
+        ("ami_sdm", 80),
+        ("notsofar_sc", 80),
+        ("libri_aba_2spk", 70),
+        ("libri_aba_3spk", 50),
+        ("libri_clean_1spk", 90),
+        ("libri_heavy_ov_2spk", 60),
+        ("gsm8k_retention", 40),
+    ]
+    for src, cnt in source_counts:
+        for _ in range(cnt):
+            fake_rows.append({"meta": json.dumps({"source": src})})
+
+    buckets, gsm_ids = _build_micro_sft_pools(fake_rows, seed=42)
+    assert len(buckets["real"]) == 160
+    assert len(buckets["aba"]) == 120
+    assert len(buckets["clean_1spk"]) == 90
+    assert len(buckets["heavy_ov"]) == 60
+    assert len(gsm_ids) == 40
+
+    schedule = _sample_micro_sft_schedule(buckets, gsm_ids, total_steps=200, bs=8, grad_accum=2, seed=42)
+    assert len(schedule) == 400
+    gsm_mbs = [rows for is_txt, rows in schedule if is_txt]
+    aud_mbs = [rows for is_txt, rows in schedule if not is_txt]
+    assert len(gsm_mbs) == 20 and len(aud_mbs) == 380  # exact 5.0% GSM8K micro-batches
+    for rows in gsm_mbs:
+        assert all(json.loads(fake_rows[idx]["meta"])["source"] == "gsm8k_retention" for idx in rows)
+    bucket_hits: dict[str, int] = {"real": 0, "aba": 0, "clean_1spk": 0, "heavy_ov": 0}
+    total_examples = len(schedule) * 8
+    for rows in aud_mbs:
+        for idx in rows:
+            src = json.loads(fake_rows[idx]["meta"])["source"]
+            assert src != "gsm8k_retention", "GSM8K text row leaked into an audio micro-batch!"
+            if src in ("ami_sdm", "notsofar_sc"):
+                bucket_hits["real"] += 1
+            elif src in ("libri_aba_2spk", "libri_aba_3spk"):
+                bucket_hits["aba"] += 1
+            elif src == "libri_clean_1spk":
+                bucket_hits["clean_1spk"] += 1
+            elif src == "libri_heavy_ov_2spk":
+                bucket_hits["heavy_ov"] += 1
+    assert 0.32 <= bucket_hits["real"] / total_examples <= 0.38
+    assert 0.27 <= bucket_hits["aba"] / total_examples <= 0.33
+    assert 0.15 <= bucket_hits["clean_1spk"] / total_examples <= 0.21
+    assert 0.09 <= bucket_hits["heavy_ov"] / total_examples <= 0.15
+
+    # 2. Verify completion-only label masking under BOTH left-padding and right-padding (audio + text).
+    class WordTok:
+        def __init__(self) -> None:
+            self.vocab = {
+                "<pad>": 0,
+                "<bos>": 1,
+                "<|turn>user": 2,
+                "<|boa|>": 3,
+                "<|audio|>": 4,
+                "<|eoa|>": 5,
+                "transcribe": 6,
+                "<turn|>": 7,
+                "<|turn>model": 8,
+                "solve": 9,
+                "math": 10,
+                "spk1": 20,
+                "hello": 21,
+                "world": 22,
+                "spk2": 23,
+                "reply": 24,
+                "answer": 25,
+                "42": 26,
+            }
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [self.vocab[tok] for tok in text.split() if tok]
+
+    tok = WordTok()
+    p0 = "<bos> <|turn>user <|audio|> transcribe <turn|> <|turn>model"
+    f0 = p0 + " spk1 hello world <turn|>"
+    p1 = "<bos> <|turn>user solve math <turn|> <|turn>model"
+    f1 = p1 + " answer 42 <turn|>"
+
+    # Simulate Gemma4 audio placeholder expansion (<|audio|> -> <|boa|> <|audio|>*4 <|eoa|>) in row 0.
+    seq0 = tok.encode("<bos> <|turn>user <|boa|> <|audio|> <|audio|> <|audio|> <|audio|> <|eoa|> transcribe <turn|> <|turn>model spk1 hello world <turn|>")
+    seq1 = tok.encode(f1)
+    comp0 = tok.encode("spk1 hello world <turn|>")
+    comp1 = tok.encode("answer 42 <turn|>")
+    max_l = max(len(seq0), len(seq1))
+
+    for pad_side in ("left", "right"):
+        if pad_side == "left":
+            ids = torch.tensor(
+                [[0] * (max_l - len(seq0)) + seq0, [0] * (max_l - len(seq1)) + seq1],
+                dtype=torch.long,
+            )
+            mask = torch.tensor(
+                [[0] * (max_l - len(seq0)) + [1] * len(seq0), [0] * (max_l - len(seq1)) + [1] * len(seq1)],
+                dtype=torch.long,
+            )
+        else:
+            ids = torch.tensor(
+                [seq0 + [0] * (max_l - len(seq0)), seq1 + [0] * (max_l - len(seq1))],
+                dtype=torch.long,
+            )
+            mask = torch.tensor(
+                [[1] * len(seq0) + [0] * (max_l - len(seq0)), [1] * len(seq1) + [0] * (max_l - len(seq1))],
+                dtype=torch.long,
+            )
+
+        labels = build_completion_only_labels(
+            ids,
+            mask,
+            [f0, f1],
+            [p0, p1],
+            tok,
+            audio_token="<|audio|>",
+            audio_token_id=4,
+            boa_token="<|boa|>",
+            eoa_token="<|eoa|>",
+            resp_marker="<|turn>model",
+        )
+        assert labels.shape == ids.shape
+        # Pad positions MUST be -100; non-masked tokens MUST equal exact assistant completions.
+        assert torch.all(labels[mask == 0] == -100), f"{pad_side}: pad tokens not masked!"
+        kept0 = labels[0][labels[0] != -100].tolist()
+        kept1 = labels[1][labels[1] != -100].tolist()
+        assert kept0 == comp0, f"{pad_side}: row 0 kept {kept0} != {comp0}"
+        assert kept1 == comp1, f"{pad_side}: row 1 kept {kept1} != {comp1}"
+
+        # Verify prompt tokens contribute ZERO loss even if prompt-position logits are arbitrarily perturbed!
+        torch.manual_seed(77)
+        base_logits = torch.randn((2, max_l, 32), dtype=torch.float32)
+        perturbed_logits = base_logits.clone()
+        # Corrupt every logit position whose next token is masked (-100).
+        for r in range(2):
+            for t in range(max_l - 1):
+                if int(labels[r, t + 1].item()) == -100:
+                    perturbed_logits[r, t, :] = 1e4
+
+        class _StaticLogitsModel:
+            def __init__(self, logits_t: torch.Tensor) -> None:
+                self._logits = logits_t
+
+            def __call__(self, input_ids, attention_mask=None, logits_to_keep=0):
+                if logits_to_keep and logits_to_keep > 0:
+                    return type("Out", (), {"logits": self._logits[:, -logits_to_keep:, :]})()
+                return type("Out", (), {"logits": self._logits})()
+
+        loss_a, n_a = compute_completion_ce_loss(
+            _StaticLogitsModel(base_logits), {"input_ids": ids, "attention_mask": mask}, labels, chunk_size=16
+        )
+        loss_b, n_b = compute_completion_ce_loss(
+            _StaticLogitsModel(perturbed_logits), {"input_ids": ids, "attention_mask": mask}, labels, chunk_size=16
+        )
+        ref_ce = nn.functional.cross_entropy(
+            base_logits[:, :-1, :].reshape(-1, 32),
+            labels[:, 1:].reshape(-1),
+            ignore_index=-100,
+            reduction="mean",
+        )
+        assert n_a == n_b == len(comp0) + len(comp1)
+        assert abs(float(loss_a.item()) - float(loss_b.item())) < 1e-6, f"{pad_side}: prompt logits affected loss!"
+        assert abs(float(loss_a.item()) - float(ref_ce.item())) < 1e-6, f"{pad_side}: chunked CE diverged from ref!"
+
+    # 3. Verify Micro-SFT -> In-Memory Merge -> Re-Attach resets KL reference to post-SFT merged weights (KL == 0.0)!
+    if hasattr(transformers, "Gemma4TextConfig") and hasattr(transformers, "Gemma4ForCausalLM"):
+        pm = _make_tiny_gemma4_peft(seed=808, num_layers=2, num_kv_shared=0)
+        active_ids = [0, 2, 5, 11, 20, 21, 22, 23]
+        ple = attach_ple_adapter(pm, active_ids=active_ids, r=4, ple_scale=1.0)
+        pm.config.use_cache = False
+
+        prompt_ids = torch.tensor([[0, 0, 2, 5, 11, 14], [2, 5, 11, 14, 15, 16]], dtype=torch.long)
+        prompt_mask = torch.tensor([[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]], dtype=torch.long)
+        comp_ids = torch.tensor([[20, 21, 22, 23], [21, 22, 23, 20]], dtype=torch.long)
+        full_ids = torch.cat([prompt_ids, comp_ids], dim=1)
+        full_mask = torch.cat([prompt_mask, torch.ones_like(comp_ids)], dim=1)
+        sft_labels = full_ids.clone()
+        sft_labels[:, : prompt_ids.shape[1]] = -100
+        full_inp = {"input_ids": full_ids, "attention_mask": full_mask}
+
+        pm.eval()
+        with torch.no_grad():
+            pre_sft_logits = pm(**full_inp).logits.clone()
+
+        # Run 3 Micro-SFT steps updating both LoRA and MaskedPLEAdapter.
+        sft_optim, sft_params = _build_trainable_optim(pm, ple, lr=3e-2)
+        losses: list[float] = []
+        pm.train()
+        for _ in range(3):
+            sft_optim.zero_grad(set_to_none=True)
+            loss, n_toks = compute_completion_ce_loss(pm, full_inp, sft_labels, chunk_size=16)
+            assert n_toks == int(comp_ids.numel())
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(sft_params, 1.0)
+            sft_optim.step()
+            losses.append(float(loss.item()))
+        assert losses[-1] < losses[0], f"Micro-SFT loss failed to decrease: {losses}"
+        del sft_optim, sft_params
+
+        pm.eval()
+        with torch.no_grad():
+            post_sft_logits = pm(**full_inp).logits.clone()
+        assert float((post_sft_logits - pre_sft_logits).abs().max().item()) > 1e-2, "Micro-SFT weights did not move!"
+
+        # Merge Micro-SFT LoRA + PLE into base in-memory and re-attach fresh zero-init RLVR adapters.
+        fresh_model, fresh_ple = merge_and_reattach_adapters(
+            pm,
+            ple,
+            lora_r=4,
+            lora_alpha=8,
+            ple_lora_r=4,
+            ple_active_ids=active_ids,
+        )
+        assert fresh_ple is not None
+        assert torch.all(fresh_ple.ple_B == 0)
+
+        fresh_model.eval()
+        plen = int(prompt_ids.shape[1])
+        with torch.no_grad():
+            with fresh_model.disable_adapter(), fresh_ple.disabled():
+                ref_logits = fresh_model(**full_inp).logits.clone()
+                ref_lp = per_token_logprobs(fresh_model, full_inp, plen, comp_ids, chunk_size=16)
+            pol_logits = fresh_model(**full_inp).logits.clone()
+            pol_lp = per_token_logprobs(fresh_model, full_inp, plen, comp_ids, chunk_size=16)
+
+        # Disabled KL reference MUST match post-SFT merged weights (NOT old pre-SFT weights)!
+        assert float((ref_logits - post_sft_logits).abs().max().item()) < 1e-4, (
+            "Post-merge KL reference diverged from post-Micro-SFT logits!"
+        )
+        assert float((ref_logits - pre_sft_logits).abs().max().item()) > 1e-2, (
+            "Post-merge KL reference unexpectedly stayed at old pre-SFT base!"
+        )
+        # Initial policy vs post-SFT KL reference must have bit-exact 0.0 KL divergence!
+        log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
+        init_kl = float((torch.exp(log_ratio) - log_ratio - 1.0).mean().item())
+        assert float((pol_logits - ref_logits).abs().max().item()) < 1e-6
+        assert init_kl < 1e-6, f"Expected 0.0 initial KL after merge-and-reattach, got {init_kl}"
+
+        # Fresh RLVR adapters train cleanly while leaving the merged post-SFT KL reference frozen.
+        rl_optim, rl_params = _build_trainable_optim(fresh_model, fresh_ple, lr=2e-2)
+        fresh_model.train()
+        rl_optim.zero_grad(set_to_none=True)
+        rl_loss, _ = compute_completion_ce_loss(fresh_model, full_inp, sft_labels, chunk_size=16)
+        rl_loss.backward()
+        torch.nn.utils.clip_grad_norm_(rl_params, 1.0)
+        rl_optim.step()
+
+        fresh_model.eval()
+        with torch.no_grad():
+            with fresh_model.disable_adapter(), fresh_ple.disabled():
+                ref_logits_after = fresh_model(**full_inp).logits.clone()
+            pol_logits_after = fresh_model(**full_inp).logits.clone()
+        assert torch.equal(ref_logits_after, ref_logits), "Merged post-SFT KL reference mutated during RLVR!"
+        assert float((pol_logits_after - ref_logits).abs().max().item()) > 1e-3, "Fresh RLVR adapters failed to update!"
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -1444,6 +1706,7 @@ def main() -> None:
         test_greedy_anchor_mixed_logits_processor_and_chunking,
         test_per_token_logprobs_logits_to_keep_parity,
         test_ppo_epoch0_old_lp_detach_parity,
+        test_micro_sft_completion_masking_and_merge_kl_reset,
     ]
     for fn in tests:
         fn()

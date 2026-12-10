@@ -1024,6 +1024,624 @@ def _load_and_concat_extra_dataset(ds, extra_parquet_dir: str):
     return concatenate_datasets([ds, extra_ds])
 
 
+MICRO_SFT_AUDIO_WEIGHTS: tuple[tuple[str, float], ...] = (
+    ("real", 0.35),
+    ("aba", 0.30),
+    ("clean_1spk", 0.18),
+    ("heavy_ov", 0.12),
+)
+
+
+def _build_micro_sft_pools(ds, seed: int) -> tuple[dict[str, list[int]], list[int]]:
+    """Partition combined dataset into balanced Micro-SFT buckets without decoding audio bytes."""
+    meta_col = ds["meta"] if (hasattr(ds, "column_names") and "meta" in ds.column_names) else [row["meta"] for row in ds]
+
+    buckets: dict[str, list[int]] = {
+        "real": [],
+        "aba": [],
+        "clean_1spk": [],
+        "heavy_ov": [],
+    }
+    other_audio: list[int] = []
+    gsm8k: list[int] = []
+
+    for idx, raw_meta in enumerate(meta_col):
+        meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+        src = str(meta.get("source", "")) if isinstance(meta, dict) else ""
+        if src == "gsm8k_retention":
+            gsm8k.append(idx)
+        elif src in ("ami_sdm", "notsofar_sc"):
+            buckets["real"].append(idx)
+        elif src in ("libri_aba_2spk", "libri_aba_3spk"):
+            buckets["aba"].append(idx)
+        elif src == "libri_clean_1spk":
+            buckets["clean_1spk"].append(idx)
+        elif src == "libri_heavy_ov_2spk":
+            buckets["heavy_ov"].append(idx)
+        else:
+            other_audio.append(idx)
+
+    rng = random.Random(seed + 104729)
+    for idxs in buckets.values():
+        rng.shuffle(idxs)
+    rng.shuffle(other_audio)
+    rng.shuffle(gsm8k)
+
+    if not any(buckets.values()) and other_audio:
+        buckets["real"] = other_audio
+    return buckets, gsm8k
+
+
+def _sample_micro_sft_schedule(
+    audio_buckets: dict[str, list[int]],
+    gsm8k_indices: list[int],
+    *,
+    total_steps: int,
+    bs: int,
+    grad_accum: int,
+    seed: int,
+) -> list[tuple[bool, list[int]]]:
+    """Build deterministic per-micro-batch schedule: 95% balanced audio (35/30/18/12) + 5% pure-GSM8K micro-batches."""
+    total_mbs = max(0, int(total_steps)) * max(1, int(grad_accum))
+    if total_mbs == 0:
+        return []
+    bs = max(1, int(bs))
+    rng = random.Random(seed + 224737)
+
+    active_names: list[str] = []
+    active_weights: list[float] = []
+    for name, w in MICRO_SFT_AUDIO_WEIGHTS:
+        if audio_buckets.get(name):
+            active_names.append(name)
+            active_weights.append(w)
+    if not active_names:
+        for name, idxs in audio_buckets.items():
+            if idxs:
+                active_names.append(name)
+                active_weights.append(1.0)
+    if not active_names and not gsm8k_indices:
+        raise RuntimeError("Micro-SFT dataset has no usable audio or GSM8K rows")
+
+    w_sum = sum(active_weights)
+    cum_weights: list[float] = []
+    acc = 0.0
+    for w in active_weights:
+        acc += w / w_sum
+        cum_weights.append(acc)
+
+    bucket_copies = {name: list(audio_buckets[name]) for name in active_names}
+    bucket_cursors = {name: 0 for name in active_names}
+    gsm_copy = list(gsm8k_indices)
+    gsm_cursor = 0
+
+    def _next_from_bucket(name: str) -> int:
+        arr = bucket_copies[name]
+        cur = bucket_cursors[name]
+        if cur >= len(arr):
+            rng.shuffle(arr)
+            cur = 0
+        bucket_cursors[name] = cur + 1
+        return arr[cur]
+
+    def _next_gsm() -> int:
+        nonlocal gsm_cursor
+        if gsm_cursor >= len(gsm_copy):
+            rng.shuffle(gsm_copy)
+            gsm_cursor = 0
+        val = gsm_copy[gsm_cursor]
+        gsm_cursor += 1
+        return val
+
+    schedule: list[tuple[bool, list[int]]] = []
+    for mb_idx in range(total_mbs):
+        use_gsm = bool(gsm_copy) and (not active_names or (mb_idx % 20 == 19))
+        if use_gsm:
+            schedule.append((True, [_next_gsm() for _ in range(bs)]))
+            continue
+        rows: list[int] = []
+        for _ in range(bs):
+            r = rng.random()
+            chosen = active_names[-1]
+            for name, cw in zip(active_names, cum_weights, strict=True):
+                if r <= cw:
+                    chosen = name
+                    break
+            rows.append(_next_from_bucket(chosen))
+        schedule.append((False, rows))
+    return schedule
+
+
+def _tokenize_no_special(tokenizer, text: str) -> list[int]:
+    if hasattr(tokenizer, "encode"):
+        return [int(x) for x in tokenizer.encode(text, add_special_tokens=False)]
+    return [int(x) for x in tokenizer(text, add_special_tokens=False)["input_ids"]]
+
+
+def build_completion_only_labels(
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    full_texts: list[str],
+    prompt_texts: list[str],
+    tokenizer,
+    *,
+    audio_token: str | None = None,
+    audio_token_id: int | None = None,
+    boa_token: str | None = None,
+    eoa_token: str | None = None,
+    resp_marker: str = "<|turn>model\n",
+) -> torch.Tensor:
+    """Mask padding and user-prompt tokens to -100 so cross-entropy trains strictly on assistant completion tokens."""
+    labels = input_ids.clone()
+    bsz, seq_len = int(labels.shape[0]), int(labels.shape[1])
+    marker_ids = _tokenize_no_special(tokenizer, resp_marker) if resp_marker else []
+
+    for i in range(bsz):
+        if attention_mask is not None:
+            valid_mask = attention_mask[i] != 0
+            labels[i, ~valid_mask] = -100
+            nz = torch.nonzero(valid_mask, as_tuple=False).flatten()
+            if nz.numel() == 0:
+                labels[i, :] = -100
+                continue
+            start_pos = int(nz[0].item())
+            end_pos = int(nz[-1].item()) + 1
+        else:
+            start_pos = 0
+            end_pos = seq_len
+
+        real_ids = input_ids[i, start_pos:end_pos].tolist()
+        real_len = len(real_ids)
+        full_t = full_texts[i]
+        prompt_t = prompt_texts[i]
+        prompt_tok_len: int | None = None
+
+        # Tier 1: exact completion suffix verification (handles audio and text identically without re-running mel FE).
+        if full_t.startswith(prompt_t):
+            comp_t = full_t[len(prompt_t) :]
+            if comp_t:
+                comp_ids = _tokenize_no_special(tokenizer, comp_t)
+                if 0 < len(comp_ids) < real_len and real_ids[-len(comp_ids) :] == comp_ids:
+                    prompt_tok_len = real_len - len(comp_ids)
+
+        # Tier 2: exact prompt prefix verification (with dynamic audio placeholder expansion if present).
+        if prompt_tok_len is None:
+            p_text = prompt_t
+            if audio_token and audio_token_id is not None and audio_token in p_text:
+                n_aud = sum(1 for tid in real_ids if tid == audio_token_id)
+                if n_aud > 0:
+                    if boa_token and boa_token not in p_text:
+                        rep = f"{boa_token}{audio_token * n_aud}{eoa_token or ''}"
+                    else:
+                        rep = audio_token * n_aud
+                    p_text = p_text.replace(audio_token, rep, 1)
+            p_ids = _tokenize_no_special(tokenizer, p_text)
+            if 0 < len(p_ids) <= real_len:
+                if real_ids[: len(p_ids)] == p_ids:
+                    prompt_tok_len = len(p_ids)
+                else:
+                    lcp = 0
+                    while lcp < len(p_ids) and lcp < real_len and real_ids[lcp] == p_ids[lcp]:
+                        lcp += 1
+                    if lcp >= max(1, len(p_ids) - 1):
+                        prompt_tok_len = lcp
+
+        # Tier 3: last assistant response marker fallback (matches Halo SFT / Gemma 4 `<|turn>model\n`).
+        if prompt_tok_len is None and marker_ids:
+            m_len = len(marker_ids)
+            for pos in range(real_len - m_len, -1, -1):
+                if real_ids[pos : pos + m_len] == marker_ids:
+                    prompt_tok_len = pos + m_len
+                    break
+
+        if prompt_tok_len is None:
+            prompt_tok_len = real_len
+        prompt_tok_len = max(0, min(real_len, prompt_tok_len))
+        labels[i, : start_pos + prompt_tok_len] = -100
+
+    return labels
+
+
+def compute_completion_ce_loss(
+    model,
+    batch_inputs: dict,
+    labels: torch.Tensor,
+    chunk_size: int = 128,
+) -> tuple[torch.Tensor, int]:
+    """Compute exact completion-only causal-LM cross-entropy using logits_to_keep + chunked fp32 F.cross_entropy."""
+    seq_len = int(labels.shape[1])
+    if seq_len <= 1:
+        return labels.new_zeros((), dtype=torch.float32), 0
+
+    shift_labels = labels[:, 1:]
+    valid_cols = torch.nonzero((shift_labels != -100).any(dim=0), as_tuple=False).flatten()
+    if valid_cols.numel() == 0:
+        return labels.new_zeros((), dtype=torch.float32), 0
+
+    first_col = int(valid_cols[0].item())
+    last_col = int(valid_cols[-1].item())
+    keep_n = seq_len - first_col
+    span_len = last_col - first_col + 1
+
+    try:
+        out = model(**batch_inputs, logits_to_keep=keep_n)
+    except TypeError as exc:
+        if "logits_to_keep" not in str(exc):
+            raise
+        out = model(**batch_inputs)
+
+    logits_seq = int(out.logits.shape[1])
+    if logits_seq == keep_n:
+        logits = out.logits[:, :span_len, :]
+    elif logits_seq >= seq_len:
+        logits = out.logits[:, first_col : last_col + 1, :]
+    else:
+        offset = logits_seq - keep_n
+        logits = out.logits[:, offset : offset + span_len, :]
+
+    target_labels = shift_labels[:, first_col : last_col + 1]
+    chunk = max(16, int(chunk_size))
+    loss_sum = logits.new_zeros((), dtype=torch.float32)
+    tok_count = 0
+    for s in range(0, span_len, chunk):
+        e = min(span_len, s + chunk)
+        c_tgt = target_labels[:, s:e].reshape(-1)
+        c_valid = c_tgt != -100
+        n_val = int(c_valid.sum().item())
+        if n_val == 0:
+            continue
+        c_logits = logits[:, s:e, :].reshape(-1, logits.shape[-1])[c_valid].float()
+        loss_sum = loss_sum + F.cross_entropy(c_logits, c_tgt[c_valid], reduction="sum")
+        tok_count += n_val
+
+    if tok_count == 0:
+        return logits.sum() * 0.0, 0
+    return loss_sum / float(tok_count), tok_count
+
+
+def _prepare_micro_sft_step_batches(
+    ds,
+    step_mbs: list[tuple[bool, list[int]]],
+    processor,
+    tone_aug_prob: float,
+    step_seed: int,
+) -> list[tuple[dict, torch.Tensor, bool]]:
+    """Decode WAVs, apply gentle multi-turn tone aug (never on libri_clean_1spk), and build completion-masked tensors."""
+    local_rng = random.Random(step_seed)
+    prepared: list[tuple[dict, torch.Tensor, bool]] = []
+    audio_tok = getattr(processor, "audio_token", None)
+    audio_tok_id = getattr(processor, "audio_token_id", None)
+    boa_tok = getattr(processor, "boa_token", None)
+    eoa_tok = getattr(processor, "eoa_token", None)
+
+    for is_text_only, row_idxs in step_mbs:
+        full_texts: list[str] = []
+        prompt_texts: list[str] = []
+        audios: list[np.ndarray] = []
+
+        for idx in row_idxs:
+            row = ds[idx]
+            meta = json.loads(row["meta"]) if isinstance(row["meta"], str) else row["meta"]
+            src = str(meta.get("source", "")) if isinstance(meta, dict) else ""
+            msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
+            user_only = [m for m in msgs if m.get("role") != "assistant"]
+            full_t = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+            prompt_t = processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True)
+
+            if not is_text_only:
+                row_auds = row.get("audios") or []
+                if not row_auds:
+                    continue
+                wav = decode_wav_bytes(row_auds[0])
+                segs = meta.get("segments", []) if isinstance(meta, dict) else []
+                if (
+                    tone_aug_prob > 0.0
+                    and src != "libri_clean_1spk"
+                    and len(segs) >= 2
+                    and local_rng.random() < tone_aug_prob
+                ):
+                    wav = augment_clip_intra_speaker_turns(
+                        wav,
+                        segs,
+                        TARGET_SR,
+                        local_rng,
+                        shift_turn_prob=0.40,
+                    )
+                audios.append(wav)
+            full_texts.append(full_t)
+            prompt_texts.append(prompt_t)
+
+        if not full_texts:
+            continue
+
+        proc_kwargs: dict = {
+            "text": full_texts,
+            "return_tensors": "pt",
+            "padding": True,
+            "pad_to_multiple_of": 8,
+            "add_special_tokens": False,
+        }
+        if not is_text_only:
+            proc_kwargs["audio"] = audios
+        try:
+            batch_cpu = processor(**proc_kwargs)
+        except TypeError:
+            proc_kwargs.pop("pad_to_multiple_of", None)
+            batch_cpu = processor(**proc_kwargs)
+
+        batch_dict = dict(batch_cpu)
+        labels_cpu = build_completion_only_labels(
+            batch_dict["input_ids"],
+            batch_dict.get("attention_mask"),
+            full_texts,
+            prompt_texts,
+            processor.tokenizer,
+            audio_token=audio_tok,
+            audio_token_id=audio_tok_id,
+            boa_token=boa_tok,
+            eoa_token=eoa_tok,
+        )
+        prepared.append((batch_dict, labels_cpu, is_text_only))
+    return prepared
+
+
+def _build_trainable_optim(
+    model,
+    ple_adapter: MaskedPLEAdapter | None,
+    lr: float,
+) -> tuple[torch.optim.Optimizer, list[nn.Parameter]]:
+    """Build fused AdamW with weight_decay=0.01 on LoRA params and weight_decay=0.0 on PLE params."""
+    if ple_adapter is not None:
+        ple_params = ple_adapter.trainable_parameters()
+        ple_param_ids = {id(p) for p in ple_params}
+        lora_params = [p for p in model.parameters() if p.requires_grad and id(p) not in ple_param_ids]
+        trainable_params = lora_params + ple_params
+        optim = torch.optim.AdamW(
+            [
+                {"params": lora_params, "weight_decay": 0.01},
+                {"params": ple_params, "weight_decay": 0.0},
+            ],
+            lr=lr,
+            fused=torch.cuda.is_available(),
+        )
+    else:
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        optim = torch.optim.AdamW(
+            trainable_params,
+            lr=lr,
+            weight_decay=0.01,
+            fused=torch.cuda.is_available(),
+        )
+    return optim, trainable_params
+
+
+def merge_and_reattach_adapters(
+    model,
+    ple_adapter: MaskedPLEAdapter | None,
+    *,
+    lora_r: int,
+    lora_alpha: int,
+    ple_lora_r: int,
+    ple_active_ids: list[int] | None,
+) -> tuple[PeftModel, MaskedPLEAdapter | None]:
+    """Fold trained PLE + LoRA deltas into base weights in-memory and re-attach fresh zero-init RLVR adapters."""
+    if hasattr(model, "gradient_checkpointing_disable"):
+        with contextlib.suppress(Exception):
+            model.gradient_checkpointing_disable()
+    model.eval()
+    if ple_adapter is not None:
+        ple_adapter.merge_into_base()
+    merged_base = model.merge_and_unload()
+    assert not hasattr(merged_base, "peft_config"), "Base model still carries unmerged peft_config after merge!"
+
+    lora_cfg = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=0.0,
+        bias="none",
+        target_modules="all-linear",
+        task_type="CAUSAL_LM",
+    )
+    fresh_model = get_peft_model(merged_base, lora_cfg)
+    fresh_ple: MaskedPLEAdapter | None = None
+    if ple_lora_r > 0 and ple_active_ids:
+        fresh_ple = attach_ple_adapter(fresh_model, active_ids=ple_active_ids, r=ple_lora_r, ple_scale=1.0)
+    fresh_model.config.use_cache = True
+    return fresh_model, fresh_ple
+
+
+def _sanitize_adapter_card(adapter_dir: Path, base_model_id: str) -> None:
+    """Replace local filesystem paths in PEFT's auto-generated README frontmatter with valid HF base_model ID."""
+    readme = adapter_dir / "README.md"
+    if not readme.is_file():
+        return
+    txt = readme.read_text(encoding="utf-8", errors="ignore")
+    fixed = re.sub(r"(?m)^base_model:\s*/.*$", f"base_model: {base_model_id}", txt)
+    if fixed != txt:
+        readme.write_text(fixed, encoding="utf-8")
+
+
+def _run_micro_sft_warmstart(
+    model,
+    ple_adapter: MaskedPLEAdapter | None,
+    ds,
+    prefetch_processor,
+    prefetch_pool: ThreadPoolExecutor,
+    *,
+    steps: int,
+    lr: float,
+    bs: int,
+    grad_accum: int,
+    grad_ckpt: bool,
+    logprob_chunk: int,
+    tone_aug_prob: float,
+    seed: int,
+) -> float:
+    """Run opt-in balanced Micro-SFT warmstart (LoRA + PLE) with completion-only CE and OOM self-healing."""
+    audio_buckets, gsm8k_indices = _build_micro_sft_pools(ds, seed)
+    schedule = _sample_micro_sft_schedule(
+        audio_buckets,
+        gsm8k_indices,
+        total_steps=steps,
+        bs=bs,
+        grad_accum=grad_accum,
+        seed=seed,
+    )
+    n_gsm_mbs = sum(1 for is_txt, _ in schedule if is_txt)
+    sys.stdout.write(
+        f"MICRO_SFT_START steps={steps} lr={lr:.2e} bs={bs} grad_accum={grad_accum} eff_bs={bs * grad_accum} "
+        f"real={len(audio_buckets.get('real', []))} aba={len(audio_buckets.get('aba', []))} "
+        f"clean_1spk={len(audio_buckets.get('clean_1spk', []))} heavy_ov={len(audio_buckets.get('heavy_ov', []))} "
+        f"gsm8k={len(gsm8k_indices)} gsm_mbs={n_gsm_mbs}/{len(schedule)} tone_aug={tone_aug_prob}\n"
+    )
+    sys.stdout.flush()
+
+    sft_grad_ckpt = bool(grad_ckpt)
+    sft_input_grads = False
+    sft_sub_bs = max(1, int(bs))
+    sft_chunk = max(16, int(logprob_chunk))
+    use_cuda = torch.cuda.is_available()
+
+    model.config.use_cache = False
+    if sft_grad_ckpt:
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+            sft_input_grads = True
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    sft_optim, sft_params = _build_trainable_optim(model, ple_adapter, lr=lr)
+    sft_warmup = min(15, max(1, int(steps)))
+
+    def sft_lr_lambda(cur_step: int) -> float:
+        if cur_step < sft_warmup:
+            return float(cur_step + 1) / float(max(1, sft_warmup))
+        progress = float(cur_step - sft_warmup) / float(max(1, steps - sft_warmup))
+        progress = min(1.0, max(0.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return 0.15 + 0.85 * cosine
+
+    sft_sched = torch.optim.lr_scheduler.LambdaLR(sft_optim, sft_lr_lambda)
+
+    def _step_slice(s_idx: int) -> list[tuple[bool, list[int]]]:
+        lo = (s_idx - 1) * grad_accum
+        return schedule[lo : lo + grad_accum]
+
+    t_sft0 = time.time()
+    loss_hist: list[float] = []
+    sanity_logged = False
+
+    prefetch_fut = prefetch_pool.submit(
+        _prepare_micro_sft_step_batches,
+        ds,
+        _step_slice(1),
+        prefetch_processor,
+        tone_aug_prob,
+        seed * 1_000_033 + 1,
+    )
+
+    try:
+        for sft_step in range(1, steps + 1):
+            step_batches = prefetch_fut.result()
+            if sft_step < steps:
+                prefetch_fut = prefetch_pool.submit(
+                    _prepare_micro_sft_step_batches,
+                    ds,
+                    _step_slice(sft_step + 1),
+                    prefetch_processor,
+                    tone_aug_prob,
+                    seed * 1_000_033 + sft_step + 1,
+                )
+
+            if not sanity_logged and step_batches:
+                b0, lab0, is_txt0 = step_batches[0]
+                n_active0 = int((lab0[:, 1:] != -100).sum().item())
+                n_masked0 = int((lab0[:, 1:] == -100).sum().item())
+                aud_tok_id = getattr(prefetch_processor, "audio_token_id", None)
+                n_aud0 = int((b0["input_ids"] == aud_tok_id).sum().item()) if aud_tok_id is not None else 0
+                sys.stdout.write(
+                    f"MICRO_SFT_SANITY_CHECK text_only={is_txt0} seq_len={int(lab0.shape[1])} "
+                    f"masked_tokens={n_masked0} active_comp_tokens={n_active0} audio_tokens={n_aud0}\n"
+                )
+                sys.stdout.flush()
+                sanity_logged = True
+
+            n_valid_mbs = max(1, len(step_batches))
+            while True:
+                sft_optim.zero_grad(set_to_none=True)
+                step_loss_sum = 0.0
+                used_mbs = 0
+                try:
+                    model.train()
+                    for batch_cpu, labels_cpu, _is_txt in step_batches:
+                        total_b = int(batch_cpu["input_ids"].shape[0])
+                        mb_valid_toks = int((labels_cpu[:, 1:] != -100).sum().item())
+                        if mb_valid_toks == 0:
+                            continue
+                        sub_step = max(1, min(sft_sub_bs, total_b))
+                        mb_loss_val = 0.0
+                        for start in range(0, total_b, sub_step):
+                            end = min(total_b, start + sub_step)
+                            sub_inp = _slice_range(batch_cpu, start, end, total_b, to_cuda=use_cuda)
+                            sub_lab = labels_cpu[start:end]
+                            if use_cuda:
+                                sub_lab = sub_lab.to("cuda", non_blocking=True)
+                            sub_loss, sub_toks = compute_completion_ce_loss(
+                                model, sub_inp, sub_lab, chunk_size=sft_chunk
+                            )
+                            if sub_toks > 0:
+                                weight = (float(sub_toks) / float(mb_valid_toks)) / float(n_valid_mbs)
+                                (sub_loss * weight).backward()
+                                mb_loss_val += float(sub_loss.item()) * (float(sub_toks) / float(mb_valid_toks))
+                            del sub_inp, sub_lab, sub_loss
+                        step_loss_sum += mb_loss_val
+                        used_mbs += 1
+
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(sft_params, 1.0))
+                    sft_optim.step()
+                    sft_sched.step()
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    sft_optim.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    if sft_grad_ckpt and sft_sub_bs <= 1 and sft_chunk <= 32:
+                        raise
+                    if not sft_grad_ckpt:
+                        sft_grad_ckpt = True
+                        if not sft_input_grads and hasattr(model, "enable_input_require_grads"):
+                            model.enable_input_require_grads()
+                            sft_input_grads = True
+                        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                    sft_sub_bs = max(1, sft_sub_bs // 2)
+                    sft_chunk = max(32, sft_chunk // 2)
+                    sys.stdout.write(
+                        f"OOM_RECOVER_MICRO_SFT grad_ckpt={sft_grad_ckpt} new_sub_bs={sft_sub_bs} "
+                        f"new_chunk={sft_chunk}\n"
+                    )
+                    sys.stdout.flush()
+
+            step_loss = step_loss_sum / float(max(1, used_mbs))
+            loss_hist.append(step_loss)
+            del step_batches
+
+            if sft_step == 1 or sft_step % 10 == 0 or sft_step == steps:
+                avg_loss = float(np.mean(loss_hist[-10:]))
+                cur_lr = float(sft_sched.get_last_lr()[0])
+                vram_gb = torch.cuda.max_memory_allocated() / 1e9 if use_cuda else 0.0
+                elapsed_s = time.time() - t_sft0
+                sys.stdout.write(
+                    f"[micro-sft step {sft_step}/{steps}] loss={avg_loss:.4f} "
+                    f"(step_loss={step_loss:.4f}) lr={cur_lr:.2e} gnorm={grad_norm:.3f} "
+                    f"vram={vram_gb:.1f}GB ({elapsed_s:.1f}s)\n"
+                )
+                sys.stdout.flush()
+    finally:
+        del sft_optim, sft_sched, sft_params
+        if sft_grad_ckpt and hasattr(model, "gradient_checkpointing_disable"):
+            with contextlib.suppress(Exception):
+                model.gradient_checkpointing_disable()
+
+    return float(np.mean(loss_hist[-10:])) if loss_hist else 0.0
+
+
 def _repeat_batch(batch_dict: dict, repeats: int, batch_dim: int) -> dict:
     out = {}
     for k, v in batch_dict.items():
@@ -1208,6 +1826,10 @@ def main():
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--ple-lora-r", type=int, default=0)
     parser.add_argument("--ple-vocab-size", type=int, default=2048)
+    parser.add_argument("--micro-sft-steps", type=int, default=0)
+    parser.add_argument("--micro-sft-lr", type=float, default=1.5e-5)
+    parser.add_argument("--micro-sft-bs", type=int, default=8)
+    parser.add_argument("--micro-sft-grad-accum", type=int, default=2)
     parser.add_argument("--temperature", type=float, default=0.65)
     parser.add_argument("--greedy-anchor", action="store_true", default=True)
     parser.add_argument("--no-greedy-anchor", dest="greedy_anchor", action="store_false")
@@ -1302,6 +1924,7 @@ def main():
             resume_adapter_dir=resume_ckpt,
         )
         ple_adapter: MaskedPLEAdapter | None = None
+        ple_active_ids: list[int] | None = None
         if args.ple_lora_r > 0:
             ple_parent, ple_attr = find_ple_embedding_parent(model)
             base_ple_emb = getattr(ple_parent, ple_attr)
@@ -1343,30 +1966,46 @@ def main():
         cur_lp_chunk = max(16, int(args.logprob_chunk))
         cur_gen_chunk_bs = max(1, args.clips_per_step * args.group_size)
 
+        if args.micro_sft_steps > 0 and resume_ckpt is None:
+            sft_tone_prob = 0.25 if args.tone_aug_prob > 0.0 else 0.0
+            final_sft_loss = _run_micro_sft_warmstart(
+                model,
+                ple_adapter,
+                ds,
+                prefetch_processor,
+                prefetch_pool,
+                steps=int(args.micro_sft_steps),
+                lr=float(args.micro_sft_lr),
+                bs=int(args.micro_sft_bs),
+                grad_accum=int(args.micro_sft_grad_accum),
+                grad_ckpt=cur_grad_ckpt,
+                logprob_chunk=cur_lp_chunk,
+                tone_aug_prob=sft_tone_prob,
+                seed=args.seed,
+            )
+            # CRITICAL: fold Micro-SFT LoRA + PLE into base in-memory BEFORE RLVR so disable_adapter() KL reference
+            # is the post-Micro-SFT model (not the pre-SFT base weights).
+            model, ple_adapter = merge_and_reattach_adapters(
+                model,
+                ple_adapter,
+                lora_r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                ple_lora_r=args.ple_lora_r,
+                ple_active_ids=ple_active_ids,
+            )
+            input_grads_enabled = False
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            sys.stdout.write(
+                f"MICRO_SFT_MERGED_FOR_RLVR steps={args.micro_sft_steps} final_loss={final_sft_loss:.4f}\n"
+            )
+            sys.stdout.flush()
+
         if cur_grad_ckpt and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
             input_grads_enabled = True
-        if ple_adapter is not None:
-            ple_params = ple_adapter.trainable_parameters()
-            ple_param_ids = {id(p) for p in ple_params}
-            lora_params = [p for p in model.parameters() if p.requires_grad and id(p) not in ple_param_ids]
-            trainable_params = lora_params + ple_params
-            optim = torch.optim.AdamW(
-                [
-                    {"params": lora_params, "weight_decay": 0.01},
-                    {"params": ple_params, "weight_decay": 0.0},
-                ],
-                lr=args.lr,
-                fused=torch.cuda.is_available(),
-            )
-        else:
-            trainable_params = [p for p in model.parameters() if p.requires_grad]
-            optim = torch.optim.AdamW(
-                trainable_params,
-                lr=args.lr,
-                weight_decay=0.01,
-                fused=torch.cuda.is_available(),
-            )
+        optim, trainable_params = _build_trainable_optim(model, ple_adapter, lr=args.lr)
 
         def lr_lambda(cur_step: int) -> float:
             if cur_step < args.warmup_steps:
@@ -1811,6 +2450,7 @@ def main():
                     best_rolling_rew = rolling_rew
                     best_dir = args.out_dir / "best_adapter"
                     model.save_pretrained(best_dir)
+                    _sanitize_adapter_card(best_dir, args.base_model)
                     if ple_adapter is not None:
                         torch.save(ple_adapter.checkpoint_state(), best_dir / "ple_adapter.pt")
                     (best_dir / "best_meta.json").write_text(
@@ -1821,6 +2461,7 @@ def main():
             if step % args.save_every == 0 or step == args.steps:
                 ckpt = args.out_dir / f"step-{step}"
                 model.save_pretrained(ckpt)
+                _sanitize_adapter_card(ckpt, args.base_model)
                 if ple_adapter is not None:
                     torch.save(ple_adapter.checkpoint_state(), ckpt / "ple_adapter.pt")
                 torch.save(
