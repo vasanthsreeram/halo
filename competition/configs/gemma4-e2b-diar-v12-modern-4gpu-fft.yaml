@@ -1,7 +1,7 @@
-model_name_or_path: /tmp/gemma4-e2b-v12-init
+model_name_or_path: google/gemma-4-E2B-it
 
 dataset:
-- /vol/data/v12_modern_diverse/train_v12_modern/*.parquet
+- vasanth009/halo-gemma4-v12-modern-train@train
 conversation_field: messages
 test_size: 0.005
 
@@ -43,7 +43,7 @@ eval_strategy: steps
 eval_steps: 400
 save_total_limit: 2
 save_only_model: false
-output_dir: /vol/models/v12-modern-4gpu-fft/checkpoints
+output_dir: /tmp/gemma4-e2b-diar-v12-modern-4gpu-fft
 
 logging_steps: 20
 logging_first_step: true
