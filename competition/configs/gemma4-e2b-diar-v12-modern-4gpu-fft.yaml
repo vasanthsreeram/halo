@@ -1,0 +1,57 @@
+model_name_or_path: /tmp/gemma4-e2b-v12-init
+
+dataset:
+- /vol/data/v12_modern_diverse/train_v12_modern/*.parquet
+conversation_field: messages
+test_size: 0.005
+
+attn_implementation: sdpa
+use_liger_kernel: true
+packing: false
+max_length: 1536
+gradient_checkpointing: false
+
+# Stage-12A 4x H100 Multi-GPU Full-Conformer + Projector + 2B LM Fine-Tune on ~187k Modern Multi-Domain Corpus:
+# People's Speech (35k) + VoxPopuli-en (20k) + LoquaciousSet (20k) + Common Voice 17 (15k)
+# + Modern 2-4spk Parallel/Sparse Mixes (10k) + Controlled LibriSpeech (40k) + AMI IHM (5k)
+# + Real AMI/NOTSOFAR Meetings + v11 Precision/Parallel + GSM8K Retention (~42.7k).
+use_peft: false
+bf16: true
+freeze_layers_patterns:
+- "model.vision_tower.*"
+- "model.embed_vision.*"
+- "model.language_model.embed_tokens.weight"
+- "model.language_model.embed_tokens_per_layer.weight"
+
+per_device_train_batch_size: 16
+per_device_eval_batch_size: 16
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+
+optim: adamw_torch_fused
+tf32: true
+learning_rate: 1.2e-05
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+weight_decay: 0.01
+
+save_strategy: steps
+save_steps: 400
+eval_strategy: steps
+eval_steps: 400
+save_total_limit: 2
+save_only_model: false
+output_dir: /vol/models/v12-modern-4gpu-fft/checkpoints
+
+logging_steps: 20
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 8
+dataloader_pin_memory: true
+dataloader_prefetch_factor: 4
+seed: 42
+
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+pad_token: <pad>
