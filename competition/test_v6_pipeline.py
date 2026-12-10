@@ -35,6 +35,10 @@ from trl import ModelConfig, SFTConfig
 if not hasattr(sys.modules["transformers"], "AutoModelForMultimodalLM"):
     sys.modules["transformers"].__dict__["AutoModelForMultimodalLM"] = transformers.AutoModelForCausalLM
 
+from safetensors.torch import load_file as safetensors_load_file  # noqa: E402
+from safetensors.torch import save_file as safetensors_save_file  # noqa: E402
+
+from competition.blend_checkpoints import blend_safetensors_models  # noqa: E402
 from competition.build_v6_tone_invariant_dataset import (  # noqa: E402
     DEFAULT_LIBRI_K_COUNTS,
     _select_evenly_spaced_shards,
@@ -1735,6 +1739,58 @@ def test_score_clip_der_decomposition_and_fa_penalty() -> None:
     assert math.isclose(out_par[1][0], r_pad_fa, abs_tol=1e-6)
 
 
+def test_blend_safetensors_models_sharded_and_single() -> None:
+    """Verify exact fp32 linear weight blending across single and sharded safetensors checkpoints."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dir_a = root / "model_a"
+        dir_b = root / "model_b"
+        out_dir = root / "blended"
+        dir_a.mkdir()
+        dir_b.mkdir()
+
+        w1_a = torch.full((4, 6), 1.0, dtype=torch.bfloat16)
+        w1_b = torch.full((4, 6), 3.0, dtype=torch.bfloat16)
+        w2_a = torch.full((3, 5), 10.0, dtype=torch.float32)
+        w2_b = torch.full((3, 5), 20.0, dtype=torch.float32)
+        idx_buf = torch.tensor([0, 1, 2], dtype=torch.int64)
+
+        safetensors_save_file(
+            {"layer1.weight": w1_a, "meta.idx": idx_buf}, str(dir_a / "model-00001-of-00002.safetensors")
+        )
+        safetensors_save_file({"layer2.weight": w2_a}, str(dir_a / "model-00002-of-00002.safetensors"))
+        safetensors_save_file(
+            {"layer1.weight": w1_b, "meta.idx": idx_buf}, str(dir_b / "model-00001-of-00002.safetensors")
+        )
+        safetensors_save_file({"layer2.weight": w2_b}, str(dir_b / "model-00002-of-00002.safetensors"))
+        index_json = json.dumps(
+            {
+                "metadata": {"total_size": 100},
+                "weight_map": {
+                    "layer1.weight": "model-00001-of-00002.safetensors",
+                    "meta.idx": "model-00001-of-00002.safetensors",
+                    "layer2.weight": "model-00002-of-00002.safetensors",
+                },
+            }
+        )
+        (dir_a / "model.safetensors.index.json").write_text(index_json, encoding="utf-8")
+        (dir_b / "model.safetensors.index.json").write_text(index_json, encoding="utf-8")
+        (dir_b / "config.json").write_text('{"model_type": "gemma4"}', encoding="utf-8")
+
+        info = blend_safetensors_models(dir_a, dir_b, alpha=0.25, out_dir=out_dir)
+        assert info["n_tensors"] == 3 and info["n_float_tensors"] == 2
+        assert (out_dir / "config.json").is_file()
+        assert (out_dir / "model.safetensors.index.json").is_file()
+
+        s1 = safetensors_load_file(str(out_dir / "model-00001-of-00002.safetensors"))
+        s2 = safetensors_load_file(str(out_dir / "model-00002-of-00002.safetensors"))
+        assert s1["layer1.weight"].dtype == torch.bfloat16
+        assert torch.allclose(s1["layer1.weight"].float(), torch.full((4, 6), 1.5), atol=1e-2)
+        assert torch.equal(s1["meta.idx"], idx_buf)
+        assert s2["layer2.weight"].dtype == torch.float32
+        assert torch.allclose(s2["layer2.weight"], torch.full((3, 5), 12.5), atol=1e-5)
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -1751,6 +1807,7 @@ def main() -> None:
         test_ppo_epoch0_old_lp_detach_parity,
         test_micro_sft_completion_masking_and_merge_kl_reset,
         test_score_clip_der_decomposition_and_fa_penalty,
+        test_blend_safetensors_models_sharded_and_single,
     ]
     for fn in tests:
         fn()
