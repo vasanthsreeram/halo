@@ -45,7 +45,7 @@ from competition.build_v6_tone_invariant_dataset import (  # noqa: E402
     sample_speakers_with_f0,
     synthesize_multiturn_tone_libri_rows,
 )
-from competition.eval_diarization_stt import decode_wav_bytes  # noqa: E402
+from competition.eval_diarization_stt import decode_wav_bytes, score_clip  # noqa: E402
 from competition.eval_tone_invariance import aggregate_counterfactual_scores  # noqa: E402
 from competition.tone_augment import (  # noqa: E402
     TARGET_SR,
@@ -1437,11 +1437,15 @@ def test_ppo_epoch0_old_lp_detach_parity() -> None:
 
 
 def test_micro_sft_completion_masking_and_merge_kl_reset() -> None:
-    # 1. Verify balanced Micro-SFT sampling pool (35/30/18/12/5) and strict pure-GSM8K micro-batch isolation.
+    # 1. Verify balanced 5-bucket Micro-SFT sampling pool (30/22/20/13/10 + 5% GSM8K) and k=2..5 stratification.
     fake_rows: list[dict] = []
     source_counts = [
         ("ami_sdm", 80),
         ("notsofar_sc", 80),
+        ("libri_2spk", 40),
+        ("libri_3spk", 20),
+        ("libri_4spk", 15),
+        ("libri_5spk", 10),
         ("libri_aba_2spk", 70),
         ("libri_aba_3spk", 50),
         ("libri_clean_1spk", 90),
@@ -1454,6 +1458,7 @@ def test_micro_sft_completion_masking_and_merge_kl_reset() -> None:
 
     buckets, gsm_ids = _build_micro_sft_pools(fake_rows, seed=42)
     assert len(buckets["real"]) == 160
+    assert len(buckets["multi_ov"]) == 40 * 4  # stratified round-robin across k=2,3,4,5
     assert len(buckets["aba"]) == 120
     assert len(buckets["clean_1spk"]) == 90
     assert len(buckets["heavy_ov"]) == 60
@@ -1466,7 +1471,8 @@ def test_micro_sft_completion_masking_and_merge_kl_reset() -> None:
     assert len(gsm_mbs) == 20 and len(aud_mbs) == 380  # exact 5.0% GSM8K micro-batches
     for rows in gsm_mbs:
         assert all(json.loads(fake_rows[idx]["meta"])["source"] == "gsm8k_retention" for idx in rows)
-    bucket_hits: dict[str, int] = {"real": 0, "aba": 0, "clean_1spk": 0, "heavy_ov": 0}
+    bucket_hits: dict[str, int] = {"real": 0, "multi_ov": 0, "aba": 0, "clean_1spk": 0, "heavy_ov": 0}
+    multi_k_hits: dict[str, int] = {"libri_2spk": 0, "libri_3spk": 0, "libri_4spk": 0, "libri_5spk": 0}
     total_examples = len(schedule) * 8
     for rows in aud_mbs:
         for idx in rows:
@@ -1474,16 +1480,26 @@ def test_micro_sft_completion_masking_and_merge_kl_reset() -> None:
             assert src != "gsm8k_retention", "GSM8K text row leaked into an audio micro-batch!"
             if src in ("ami_sdm", "notsofar_sc"):
                 bucket_hits["real"] += 1
+            elif src in multi_k_hits:
+                bucket_hits["multi_ov"] += 1
+                multi_k_hits[src] += 1
             elif src in ("libri_aba_2spk", "libri_aba_3spk"):
                 bucket_hits["aba"] += 1
             elif src == "libri_clean_1spk":
                 bucket_hits["clean_1spk"] += 1
             elif src == "libri_heavy_ov_2spk":
                 bucket_hits["heavy_ov"] += 1
-    assert 0.32 <= bucket_hits["real"] / total_examples <= 0.38
-    assert 0.27 <= bucket_hits["aba"] / total_examples <= 0.33
-    assert 0.15 <= bucket_hits["clean_1spk"] / total_examples <= 0.21
-    assert 0.09 <= bucket_hits["heavy_ov"] / total_examples <= 0.15
+    assert 0.27 <= bucket_hits["real"] / total_examples <= 0.33
+    assert 0.19 <= bucket_hits["multi_ov"] / total_examples <= 0.25
+    assert 0.17 <= bucket_hits["aba"] / total_examples <= 0.23
+    assert 0.10 <= bucket_hits["clean_1spk"] / total_examples <= 0.16
+    assert 0.07 <= bucket_hits["heavy_ov"] / total_examples <= 0.13
+    # Verify stratified round-robin gave balanced ~25% share each to k=2,3,4,5 even though k=5 had 4x fewer raw rows!
+    k_vals = list(multi_k_hits.values())
+    k_tot = sum(k_vals)
+    assert min(k_vals) > 0 and all(0.21 <= v / k_tot <= 0.29 for v in k_vals), (
+        f"Unbalanced multi_ov stratification: {multi_k_hits}"
+    )
 
     # 2. Verify completion-only label masking under BOTH left-padding and right-padding (audio + text).
     class WordTok:
@@ -1692,6 +1708,33 @@ def test_micro_sft_completion_masking_and_merge_kl_reset() -> None:
         assert float((pol_logits_after - ref_logits).abs().max().item()) > 1e-3, "Fresh RLVR adapters failed to update!"
 
 
+def test_score_clip_der_decomposition_and_fa_penalty() -> None:
+    """Verify score_clip DER Miss/FA/Conf breakdown and opt-in FA boundary tightness penalty."""
+    ref_segs = [{"speaker": "spk1", "start": 2.0, "end": 5.0, "text": "hello world today"}]
+    meta = {"duration_sec": 15.0, "segments": ref_segs, "num_speakers": 1, "source": "ami_sdm"}
+
+    tight_pred = "[02.0-05.0] <spk1> hello world today"
+    padded_pred = "[00.0-12.0] <spk1> hello world today"
+
+    sc_pad = score_clip(ref_segs, [{"speaker": "spk1", "start": 0.0, "end": 12.0, "text": "hello world today"}], 15.0)
+    assert math.isclose(sc_pad["der_miss"] + sc_pad["der_fa"] + sc_pad["der_conf"], sc_pad["der_num"], abs_tol=1e-6)
+    assert sc_pad["der_miss"] == 0.0 and sc_pad["der_conf"] == 0.0 and sc_pad["der_fa"] > 80.0
+
+    r_tight_0, st_tight = compute_mcar_reward(tight_pred, meta, fa_penalty=0.0)
+    r_tight_fa, _ = compute_mcar_reward(tight_pred, meta, fa_penalty=0.35)
+    assert math.isclose(r_tight_0, r_tight_fa, abs_tol=1e-6) and st_tight["der_fa"] == 0.0
+
+    r_pad_0, st_pad = compute_mcar_reward(padded_pred, meta, fa_penalty=0.0)
+    r_pad_fa, _ = compute_mcar_reward(padded_pred, meta, fa_penalty=0.35)
+    assert st_pad["der_fa"] > 1.0
+    assert math.isclose(r_pad_0 - r_pad_fa, 0.35, abs_tol=1e-6), f"Expected exact 0.35 FA drop, got {r_pad_0 - r_pad_fa}"
+
+    # Verify 3-tuple parallel worker parity.
+    out_par = score_rollouts_parallel([(tight_pred, meta, 0.35), (padded_pred, meta, 0.35)], max_workers=1)
+    assert math.isclose(out_par[0][0], r_tight_fa, abs_tol=1e-6)
+    assert math.isclose(out_par[1][0], r_pad_fa, abs_tol=1e-6)
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -1707,6 +1750,7 @@ def main() -> None:
         test_per_token_logprobs_logits_to_keep_parity,
         test_ppo_epoch0_old_lp_detach_parity,
         test_micro_sft_completion_masking_and_merge_kl_reset,
+        test_score_clip_der_decomposition_and_fa_penalty,
     ]
     for fn in tests:
         fn()

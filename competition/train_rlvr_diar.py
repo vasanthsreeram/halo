@@ -116,8 +116,8 @@ def longest_error_burst(ref_words: list[str], hyp_words: list[str]) -> int:
     return best
 
 
-def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
-    """MCAR v4 verifiable reward: cpWER + tcpWER + agnostic WER - spk attribution gap + recall + DER + count + format."""
+def compute_mcar_reward(pred_text: str, meta: dict, fa_penalty: float = 0.0) -> tuple[float, dict]:
+    """MCAR v4 verifiable reward: cpWER + tcpWER + agnostic WER - spk attribution gap + recall + DER + FA + count + format."""
     dur = float(meta["duration_sec"])
     ref_segs = meta["segments"]
     hyp_segs = parse_predicted_segments(pred_text, dur)
@@ -125,7 +125,11 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
 
     cp_wer = sc["cp_edits"] / max(1.0, float(sc["ref_words"]))
     tcp_wer = sc["tcp_edits"] / max(1.0, float(sc["ref_words"]))
-    der = sc["der_num"] / max(1.0, float(sc["der_den"]))
+    der_den = max(1.0, float(sc["der_den"]))
+    der = sc["der_num"] / der_den
+    der_miss = float(sc.get("der_miss", 0.0)) / der_den
+    der_fa = float(sc.get("der_fa", 0.0)) / der_den
+    der_conf = float(sc.get("der_conf", 0.0)) / der_den
     cnt_exact = float(sc["count_exact"])
 
     ref_all_words = " ".join(x["text"] for x in sorted(ref_segs, key=lambda u: u["start"])).split()
@@ -228,11 +232,12 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
         - 0.30 * min(1.0, spk_attr_gap)
     )
     r_der = 0.65 * max(0.0, 1.0 - der)
+    r_fa = -float(fa_penalty) * min(1.0, der_fa) if fa_penalty > 0.0 else 0.0
     r_time = 0.25 * (float(np.mean(time_scores)) if time_scores else 0.0)
     r_cnt = 0.36 * cnt_exact - 0.30 * min(4.0, float(over_cnt)) - 0.16 * min(4.0, float(under_cnt))
     r_burst = -0.06 * max(0, max_burst - 2)
     r_logic = -0.45 * dup_ratio - 0.15 * min(3, bad_time_order) - 0.18 * min(4, spurious_leaks) + 0.10 * fmt_ratio
-    reward = r_sem + r_der + r_time + r_cnt + r_burst + r_logic + r_bc_seg + r_recall
+    reward = r_sem + r_der + r_fa + r_time + r_cnt + r_burst + r_logic + r_bc_seg + r_recall
     return float(reward), {
         "cp_wer": cp_wer,
         "tcp_wer": tcp_wer,
@@ -240,6 +245,9 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
         "spk_attr_gap": spk_attr_gap,
         "word_recall": word_recall,
         "der": der,
+        "der_miss": der_miss,
+        "der_fa": der_fa,
+        "der_conf": der_conf,
         "count_exact": cnt_exact,
         "max_burst": max_burst,
         "leak_hits": spurious_leaks,
@@ -249,13 +257,15 @@ def compute_mcar_reward(pred_text: str, meta: dict) -> tuple[float, dict]:
     }
 
 
-def _score_rollout_worker(item: tuple[str, dict]) -> tuple[float, dict]:
+def _score_rollout_worker(item: tuple[str, dict] | tuple[str, dict, float]) -> tuple[float, dict]:
     """Top-level picklable worker for multi-core ProcessPoolExecutor rollout scoring."""
+    if len(item) >= 3:
+        return compute_mcar_reward(item[0], item[1], fa_penalty=float(item[2]))
     return compute_mcar_reward(item[0], item[1])
 
 
 def score_rollouts_parallel(
-    items: list[tuple[str, dict]],
+    items: list[tuple[str, dict]] | list[tuple[str, dict, float]],
     pool: ProcessPoolExecutor | None = None,
     max_workers: int = 1,
 ) -> list[tuple[float, dict]]:
@@ -1025,50 +1035,76 @@ def _load_and_concat_extra_dataset(ds, extra_parquet_dir: str):
 
 
 MICRO_SFT_AUDIO_WEIGHTS: tuple[tuple[str, float], ...] = (
-    ("real", 0.35),
-    ("aba", 0.30),
-    ("clean_1spk", 0.18),
-    ("heavy_ov", 0.12),
+    ("real", 0.30),
+    ("multi_ov", 0.22),
+    ("aba", 0.20),
+    ("clean_1spk", 0.13),
+    ("heavy_ov", 0.10),
 )
 
 
 def _build_micro_sft_pools(ds, seed: int) -> tuple[dict[str, list[int]], list[int]]:
-    """Partition combined dataset into balanced Micro-SFT buckets without decoding audio bytes."""
+    """Partition combined dataset into balanced 5-bucket Micro-SFT pools with stratified 2-5 spk multi_ov."""
     meta_col = ds["meta"] if (hasattr(ds, "column_names") and "meta" in ds.column_names) else [row["meta"] for row in ds]
 
     buckets: dict[str, list[int]] = {
         "real": [],
+        "multi_ov": [],
         "aba": [],
         "clean_1spk": [],
         "heavy_ov": [],
     }
+    multi_ov_by_k: dict[int, list[int]] = defaultdict(list)
     other_audio: list[int] = []
     gsm8k: list[int] = []
 
     for idx, raw_meta in enumerate(meta_col):
         meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
         src = str(meta.get("source", "")) if isinstance(meta, dict) else ""
+        n_spk = int(meta.get("num_speakers", 0)) if isinstance(meta, dict) else 0
         if src == "gsm8k_retention":
             gsm8k.append(idx)
         elif src in ("ami_sdm", "notsofar_sc"):
             buckets["real"].append(idx)
         elif src in ("libri_aba_2spk", "libri_aba_3spk"):
             buckets["aba"].append(idx)
-        elif src == "libri_clean_1spk":
+        elif src in ("libri_clean_1spk", "libri_1spk"):
             buckets["clean_1spk"].append(idx)
         elif src == "libri_heavy_ov_2spk":
             buckets["heavy_ov"].append(idx)
+        elif src in ("libri_2spk", "libri_3spk", "libri_4spk", "libri_5spk") or n_spk >= 2:
+            m_k = re.match(r"^libri_(\d+)spk$", src)
+            k_key = int(m_k.group(1)) if m_k else max(2, min(5, n_spk))
+            multi_ov_by_k[min(5, max(2, k_key))].append(idx)
+        elif n_spk == 1:
+            buckets["clean_1spk"].append(idx)
         else:
             other_audio.append(idx)
 
     rng = random.Random(seed + 104729)
     for idxs in buckets.values():
         rng.shuffle(idxs)
+    if multi_ov_by_k:
+        for k_idxs in multi_ov_by_k.values():
+            rng.shuffle(k_idxs)
+        # Round-robin interleave across k=2..5 so 3/4/5-speaker overlaps are equally balanced.
+        k_keys = sorted(multi_ov_by_k.keys())
+        max_len = max(len(multi_ov_by_k[k]) for k in k_keys)
+        stratified: list[int] = []
+        for pos in range(max_len):
+            for k in k_keys:
+                arr = multi_ov_by_k[k]
+                stratified.append(arr[pos % len(arr)])
+        buckets["multi_ov"] = stratified
     rng.shuffle(other_audio)
     rng.shuffle(gsm8k)
 
-    if not any(buckets.values()) and other_audio:
-        buckets["real"] = other_audio
+    if other_audio:
+        if not any(buckets.values()):
+            buckets["real"] = other_audio
+        else:
+            buckets["real"].extend(other_audio)
+            rng.shuffle(buckets["real"])
     return buckets, gsm8k
 
 
@@ -1489,7 +1525,8 @@ def _run_micro_sft_warmstart(
     n_gsm_mbs = sum(1 for is_txt, _ in schedule if is_txt)
     sys.stdout.write(
         f"MICRO_SFT_START steps={steps} lr={lr:.2e} bs={bs} grad_accum={grad_accum} eff_bs={bs * grad_accum} "
-        f"real={len(audio_buckets.get('real', []))} aba={len(audio_buckets.get('aba', []))} "
+        f"real={len(audio_buckets.get('real', []))} multi_ov={len(audio_buckets.get('multi_ov', []))} "
+        f"aba={len(audio_buckets.get('aba', []))} "
         f"clean_1spk={len(audio_buckets.get('clean_1spk', []))} heavy_ov={len(audio_buckets.get('heavy_ov', []))} "
         f"gsm8k={len(gsm8k_indices)} gsm_mbs={n_gsm_mbs}/{len(schedule)} tone_aug={tone_aug_prob}\n"
     )
@@ -1821,6 +1858,7 @@ def main():
     parser.add_argument("--min-lr-ratio", type=float, default=0.15)
     parser.add_argument("--warmup-steps", type=int, default=12)
     parser.add_argument("--kl-beta", type=float, default=0.035)
+    parser.add_argument("--fa-penalty", type=float, default=0.0)
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
@@ -2159,7 +2197,8 @@ def main():
             t_score0 = time.time()
             total_b = c_cnt * g
             decoded_texts = processor.batch_decode(comp_ids_cpu, skip_special_tokens=True)
-            score_items = list(zip(decoded_texts, all_metas_flat, strict=True))
+            fa_pen = float(args.fa_penalty)
+            score_items = [(t, m, fa_pen) for t, m in zip(decoded_texts, all_metas_flat, strict=True)]
             scored = score_rollouts_parallel(score_items, pool=score_pool, max_workers=args.score_workers)
             rewards = [r for r, _st in scored]
             stats_list = [st for _r, st in scored]
