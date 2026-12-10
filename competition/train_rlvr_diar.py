@@ -27,6 +27,7 @@ import sys
 import time
 import weakref
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -38,7 +39,7 @@ from huggingface_hub import HfApi, hf_hub_download
 from peft import LoraConfig, PeftModel, get_peft_model
 from scipy.optimize import linear_sum_assignment
 from torch import nn
-from transformers import AutoModelForMultimodalLM, AutoProcessor
+from transformers import AutoModelForMultimodalLM, AutoProcessor, LogitsProcessor, LogitsProcessorList
 
 from competition.eval_diarization_stt import (
     LINE_RE,
@@ -681,6 +682,160 @@ def load_base_with_sft_and_rl_lora(
     return model
 
 
+class GreedyAnchorMixedLogitsProcessor(LogitsProcessor):
+    """Vectorized mixed decoding processor: exact greedy anchor on `i % G == 0`, nucleus sampling elsewhere."""
+
+    def __init__(
+        self,
+        group_size: int,
+        temperature: float = 0.65,
+        top_p: float = 0.95,
+        anchor_repetition_penalty: float = 1.10,
+        sample_repetition_penalty: float = 1.08,
+        chunk_start_idx: int = 0,
+        prompt_ignore_length: int | torch.Tensor | None = None,
+    ) -> None:
+        if group_size < 1:
+            raise ValueError(f"group_size must be >= 1, got {group_size}")
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+        if anchor_repetition_penalty <= 0.0 or sample_repetition_penalty <= 0.0:
+            raise ValueError("repetition penalties must be strictly positive")
+        self.group_size = int(group_size)
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.anchor_repetition_penalty = float(anchor_repetition_penalty)
+        self.sample_repetition_penalty = float(sample_repetition_penalty)
+        self.chunk_start_idx = int(chunk_start_idx)
+        self.prompt_ignore_length = prompt_ignore_length
+        self._layout_cache: dict[
+            tuple[int, int, torch.device, torch.dtype],
+            tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor],
+        ] = {}
+
+    def _get_layout(
+        self,
+        bsz: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+        key = (bsz, self.chunk_start_idx, device, dtype)
+        cached = self._layout_cache.get(key)
+        if cached is not None:
+            return cached
+        anchor_rows = [i for i in range(bsz) if (self.chunk_start_idx + i) % self.group_size == 0]
+        sample_rows = [i for i in range(bsz) if (self.chunk_start_idx + i) % self.group_size != 0]
+        anc_idx = torch.tensor(anchor_rows, dtype=torch.long, device=device) if anchor_rows else None
+        samp_idx = torch.tensor(sample_rows, dtype=torch.long, device=device) if sample_rows else None
+        pen_vals = [
+            self.anchor_repetition_penalty
+            if (self.chunk_start_idx + i) % self.group_size == 0
+            else self.sample_repetition_penalty
+            for i in range(bsz)
+        ]
+        penalties = torch.tensor(pen_vals, dtype=dtype, device=device).unsqueeze(1)
+        layout = (anc_idx, samp_idx, penalties)
+        self._layout_cache[key] = layout
+        return layout
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        bsz, vocab_size = scores.shape
+        if bsz == 0:
+            return scores.clone()
+
+        anc_idx, samp_idx, penalties = self._get_layout(bsz, scores.device, scores.dtype)
+
+        # 1. Exact HF repetition penalty via vectorized gather/scatter (anchor vs sampled rows).
+        if (self.anchor_repetition_penalty != 1.0 or self.sample_repetition_penalty != 1.0) and input_ids.shape[1] > 0:
+            ids = input_ids
+            if isinstance(self.prompt_ignore_length, int):
+                ids = ids[:, self.prompt_ignore_length :]
+            elif isinstance(self.prompt_ignore_length, torch.Tensor):
+                if ids.shape[0] != self.prompt_ignore_length.shape[0]:
+                    raise ValueError(
+                        f"prompt_ignore_length batch {self.prompt_ignore_length.shape[0]} "
+                        f"!= input_ids batch {ids.shape[0]}"
+                    )
+                if self.prompt_ignore_length.device != ids.device:
+                    self.prompt_ignore_length = self.prompt_ignore_length.to(ids.device)
+                positions = torch.arange(ids.shape[1], device=ids.device)
+                ids = ids.masked_fill(positions[None, :] < self.prompt_ignore_length[:, None], vocab_size)
+
+            if ids.shape[1] > 0:
+                ids = ids.clamp(max=vocab_size)
+                padded = F.pad(scores, (0, 1))
+                gathered = torch.gather(padded, 1, ids)
+                penalized = torch.where(gathered < 0, gathered * penalties, gathered / penalties)
+                scores = padded.scatter(1, ids, penalized)[..., :vocab_size]
+            else:
+                scores = scores.clone()
+        else:
+            scores = scores.clone()
+
+        # 2. Sampled rows: temperature scaling + exact HF top-p nucleus filtering (keeping >= top-1).
+        if samp_idx is not None:
+            samp_scores = scores if anc_idx is None else scores.index_select(0, samp_idx)
+            if self.temperature != 1.0:
+                samp_scores = samp_scores / self.temperature
+            if self.top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(samp_scores, descending=False)
+                cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+                sorted_indices_to_remove = cumulative_probs <= (1.0 - self.top_p)
+                sorted_indices_to_remove[..., -1:] = False
+                indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+                samp_scores = samp_scores.masked_fill(indices_to_remove, float("-inf"))
+            if anc_idx is None:
+                scores = samp_scores
+            else:
+                scores.index_copy_(0, samp_idx, samp_scores)
+
+        # 3. Anchor rows: deterministic exact greedy (mask all logits except argmax to -inf).
+        if anc_idx is not None:
+            anc_scores = scores if samp_idx is None else scores.index_select(0, anc_idx)
+            best_idx = anc_scores.argmax(dim=-1, keepdim=True)
+            best_val = anc_scores.gather(1, best_idx)
+            safe_best_val = torch.where(torch.isfinite(best_val), best_val, torch.zeros_like(best_val))
+            anc_out = torch.full_like(anc_scores, float("-inf"))
+            anc_out.scatter_(1, best_idx, safe_best_val)
+            if samp_idx is None:
+                scores = anc_out
+            else:
+                scores.index_copy_(0, anc_idx, anc_out)
+
+        return scores
+
+
+def make_greedy_anchor_processor_factory(
+    group_size: int,
+    temperature: float,
+    top_p: float = 0.95,
+    anchor_repetition_penalty: float = 1.10,
+    sample_repetition_penalty: float = 1.08,
+) -> Callable[[int, dict], LogitsProcessorList]:
+    """Create a per-chunk LogitsProcessorList factory for fused greedy-anchor + sampled generation."""
+
+    def _factory(start_idx: int, sub_inp: dict) -> LogitsProcessorList:
+        mask = sub_inp.get("attention_mask")
+        pad_lens = (mask != 0).to(torch.int32).argmax(dim=1) if mask is not None else None
+        return LogitsProcessorList(
+            [
+                GreedyAnchorMixedLogitsProcessor(
+                    group_size=group_size,
+                    temperature=temperature,
+                    top_p=top_p,
+                    anchor_repetition_penalty=anchor_repetition_penalty,
+                    sample_repetition_penalty=sample_repetition_penalty,
+                    chunk_start_idx=start_idx,
+                    prompt_ignore_length=pad_lens,
+                )
+            ]
+        )
+
+    return _factory
+
+
 def per_token_logprobs(
     model,
     full_inputs: dict,
@@ -688,11 +843,30 @@ def per_token_logprobs(
     completion_ids: torch.Tensor,
     chunk_size: int = 128,
 ) -> torch.Tensor:
-    out = model(**full_inputs)
-    logits = out.logits[:, prompt_len - 1 : -1, :]
+    seq_len = int(completion_ids.shape[1])
+    if seq_len == 0:
+        return torch.empty((completion_ids.shape[0], 0), dtype=torch.float32, device=completion_ids.device)
+    if prompt_len < 1:
+        raise ValueError(f"prompt_len must be >= 1, got {prompt_len}")
+
+    keep_n = seq_len + 1
+    try:
+        out = model(**full_inputs, logits_to_keep=keep_n)
+    except TypeError as exc:
+        if "logits_to_keep" not in str(exc):
+            raise
+        out = model(**full_inputs)
+
+    logits_seq = int(out.logits.shape[1])
+    if logits_seq == keep_n:
+        logits = out.logits[:, :-1, :]
+    elif logits_seq >= prompt_len + seq_len:
+        logits = out.logits[:, prompt_len - 1 : prompt_len - 1 + seq_len, :]
+    else:
+        logits = out.logits[:, -keep_n:-1, :]
+
     chunk = max(16, int(chunk_size))
     chunks = []
-    seq_len = completion_ids.shape[1]
     for s in range(0, seq_len, chunk):
         e = min(seq_len, s + chunk)
         c_logits = logits[:, s:e, :].float()
@@ -704,6 +878,31 @@ def per_token_logprobs(
         ).view(c_tgt.shape)
         chunks.append(-nll)
     return torch.cat(chunks, dim=1)
+
+
+def compute_grpo_ppo_loss(
+    pol_lp: torch.Tensor,
+    old_lp: torch.Tensor,
+    ref_lp: torch.Tensor,
+    sub_adv: torch.Tensor,
+    sub_mask: torch.Tensor,
+    *,
+    clip_eps: float,
+    kl_beta: float,
+    norm_len: float,
+    weight_scale: float,
+) -> tuple[torch.Tensor, float]:
+    """Compute clipped Dr.GRPO/PPO surrogate loss and Schulman k3 KL for one micro-batch."""
+    ratio = torch.exp((pol_lp - old_lp).clamp(-10.0, 10.0))
+    clipped_ratio = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
+    pg_obj = torch.minimum(ratio * sub_adv, clipped_ratio * sub_adv)
+
+    log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
+    kl = torch.exp(log_ratio) - log_ratio - 1.0
+    token_loss = -pg_obj + kl_beta * kl
+    mb_loss = ((token_loss * sub_mask).sum(dim=1) / norm_len).mean() * weight_scale
+    mean_kl = float((kl * sub_mask).sum().item() / sub_mask.sum().clamp(min=1.0).item()) * weight_scale
+    return mb_loss, mean_kl
 
 
 def _find_latest_checkpoint(out_dir: Path) -> Path | None:
@@ -897,18 +1096,24 @@ def _generate_completions_oom_safe(
     pad_id: int,
     gen_kwargs: dict,
     max_chunk_bs: int,
+    logits_processor_factory: Callable[[int, dict], LogitsProcessorList] | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Run model.generate() with automatic chunk-halving on CUDA OOM."""
     total_b = int(batch_cpu["input_ids"].shape[0])
     chunk_bs = max(1, min(max_chunk_bs, total_b))
+    first_param = next(model.parameters(), None)
+    use_cuda = first_param.is_cuda if first_param is not None else torch.cuda.is_available()
     while True:
         try:
             parts: list[torch.Tensor] = []
             for start in range(0, total_b, chunk_bs):
                 end = min(total_b, start + chunk_bs)
-                sub_inp = _slice_range(batch_cpu, start, end, total_b, to_cuda=True)
+                sub_inp = _slice_range(batch_cpu, start, end, total_b, to_cuda=use_cuda)
+                call_kwargs = dict(gen_kwargs)
+                if logits_processor_factory is not None:
+                    call_kwargs["logits_processor"] = logits_processor_factory(start, sub_inp)
                 with torch.inference_mode():
-                    out = model.generate(**sub_inp, **gen_kwargs)
+                    out = model.generate(**sub_inp, **call_kwargs)
                 parts.append(out[:, prompt_len:].cpu())
                 del out, sub_inp
             if len(parts) == 1:
@@ -1230,49 +1435,33 @@ def main():
                     all_metas_flat.append(clip_metas[ci])
 
             t_gen0 = time.time()
+            rep_cpu = _repeat_batch(uniq_prompt_cpu, g, batch_dim=c_cnt)
             if args.greedy_anchor and g >= 2:
-                greedy_comps, _ = _generate_completions_oom_safe(
-                    model,
-                    uniq_prompt_cpu,
-                    uniq_plen,
-                    pad_id,
-                    {
-                        "max_new_tokens": args.max_new_tokens,
-                        "do_sample": False,
-                        "repetition_penalty": 1.10,
-                        "eos_token_id": eos_ids,
-                    },
-                    max_chunk_bs=c_cnt,
+                mixed_proc_factory = make_greedy_anchor_processor_factory(
+                    group_size=g,
+                    temperature=args.temperature,
+                    top_p=0.95,
+                    anchor_repetition_penalty=1.10,
+                    sample_repetition_penalty=1.08,
                 )
-                samp_cpu = _repeat_batch(uniq_prompt_cpu, g - 1, batch_dim=c_cnt)
-                samp_comps, cur_gen_chunk_bs = _generate_completions_oom_safe(
+                comp_ids_cpu, cur_gen_chunk_bs = _generate_completions_oom_safe(
                     model,
-                    samp_cpu,
+                    rep_cpu,
                     uniq_plen,
                     pad_id,
                     {
                         "max_new_tokens": args.max_new_tokens,
                         "do_sample": True,
-                        "temperature": args.temperature,
-                        "top_p": 0.95,
-                        "repetition_penalty": 1.08,
+                        "temperature": 1.0,
+                        "top_p": 1.0,
+                        "top_k": 0,
+                        "repetition_penalty": 1.0,
                         "eos_token_id": eos_ids,
                     },
                     max_chunk_bs=cur_gen_chunk_bs,
+                    logits_processor_factory=mixed_proc_factory,
                 )
-                del samp_cpu
-
-                max_clen = max(greedy_comps.shape[1], samp_comps.shape[1], 1)
-                comp_ids_cpu = torch.full((c_cnt * g, max_clen), pad_id, dtype=torch.long)
-                for ci in range(c_cnt):
-                    base_idx = ci * g
-                    comp_ids_cpu[base_idx, : greedy_comps.shape[1]] = greedy_comps[ci]
-                    for gi in range(g - 1):
-                        s_idx = ci * (g - 1) + gi
-                        comp_ids_cpu[base_idx + 1 + gi, : samp_comps.shape[1]] = samp_comps[s_idx]
-                del greedy_comps, samp_comps
             else:
-                rep_cpu = _repeat_batch(uniq_prompt_cpu, g, batch_dim=c_cnt)
                 comp_ids_cpu, cur_gen_chunk_bs = _generate_completions_oom_safe(
                     model,
                     rep_cpu,
@@ -1288,7 +1477,7 @@ def main():
                     },
                     max_chunk_bs=cur_gen_chunk_bs,
                 )
-                del rep_cpu
+            del rep_cpu
             gen_s = time.time() - t_gen0
 
             t_score0 = time.time()
@@ -1362,12 +1551,12 @@ def main():
             norm_len = float(max(64, args.max_new_tokens))
 
             t_ppo0 = time.time()
-            # Precompute reference & old-policy logprobs in inference_mode with OOM self-healing.
+            # Precompute reference-policy logprobs in inference_mode with OOM self-healing.
+            # old_lp is reused bit-exact from ppo_ep == 0 (pol_lp.detach()), eliminating a redundant forward pass.
             model.eval()
             while True:
                 ref_mb = max(1, min(cur_ref_mb, active_b))
                 ref_lps_cpu: list[torch.Tensor] = []
-                old_lps_cpu: list[torch.Tensor] = []
                 try:
                     for start in range(0, active_b, ref_mb):
                         end = min(active_b, start + ref_mb)
@@ -1383,16 +1572,10 @@ def main():
                                         model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
                                     ).cpu()
                                 )
-                            old_lps_cpu.append(
-                                per_token_logprobs(
-                                    model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
-                                ).cpu()
-                            )
                         del sub_inputs, sub_comp
                     break
                 except torch.cuda.OutOfMemoryError:
                     ref_lps_cpu.clear()
-                    old_lps_cpu.clear()
                     torch.cuda.empty_cache()
                     if cur_ref_mb <= 1 and cur_lp_chunk <= 32:
                         raise
@@ -1402,8 +1585,7 @@ def main():
                     sys.stdout.flush()
 
             ref_lp_all_cpu = torch.cat(ref_lps_cpu, dim=0)
-            old_lp_all_cpu = torch.cat(old_lps_cpu, dim=0)
-            del ref_lps_cpu, old_lps_cpu
+            del ref_lps_cpu
 
             if cur_grad_ckpt:
                 if not input_grads_enabled and hasattr(model, "enable_input_require_grads"):
@@ -1415,12 +1597,14 @@ def main():
             total_kl_val = 0.0
             grad_norm = 0.0
             n_ppo_ep = max(1, args.ppo_epochs)
-            for _ppo_ep in range(n_ppo_ep):
+            old_lp_all_cpu: torch.Tensor | None = None
+            for ppo_ep in range(n_ppo_ep):
                 while True:
                     mb = max(1, min(cur_mb, active_b))
                     optim.zero_grad(set_to_none=True)
                     ep_loss = 0.0
                     ep_kl = 0.0
+                    old_lp_chunks: list[torch.Tensor] | None = [] if (ppo_ep == 0 and n_ppo_ep > 1) else None
                     try:
                         for start in range(0, active_b, mb):
                             end = min(active_b, start + mb)
@@ -1429,29 +1613,35 @@ def main():
                             sub_mask = comp_mask_active[start:end].to("cuda", non_blocking=True)
                             sub_adv = adv_flat_cpu[start:end].to("cuda", non_blocking=True).unsqueeze(1)
                             ref_lp = ref_lp_all_cpu[start:end].to("cuda", non_blocking=True)
-                            old_lp = old_lp_all_cpu[start:end].to("cuda", non_blocking=True)
 
                             model.train()
                             pol_lp = per_token_logprobs(
                                 model, sub_inputs, prompt_len, sub_comp, chunk_size=cur_lp_chunk
                             )
+                            if ppo_ep == 0:
+                                old_lp = pol_lp.detach()
+                                if old_lp_chunks is not None:
+                                    old_lp_chunks.append(old_lp.cpu())
+                            else:
+                                assert old_lp_all_cpu is not None
+                                old_lp = old_lp_all_cpu[start:end].to("cuda", non_blocking=True)
 
-                            ratio = torch.exp((pol_lp - old_lp).clamp(-10.0, 10.0))
-                            clipped_ratio = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
-                            pg_obj = torch.minimum(ratio * sub_adv, clipped_ratio * sub_adv)
-
-                            log_ratio = (ref_lp - pol_lp).clamp(-10.0, 10.0)
-                            kl = torch.exp(log_ratio) - log_ratio - 1.0
-                            token_loss = -pg_obj + args.kl_beta * kl
                             weight_scale = float(end - start) / float(active_b)
-                            mb_loss = ((token_loss * sub_mask).sum(dim=1) / norm_len).mean() * weight_scale
+                            mb_loss, mb_kl = compute_grpo_ppo_loss(
+                                pol_lp,
+                                old_lp,
+                                ref_lp,
+                                sub_adv,
+                                sub_mask,
+                                clip_eps=args.clip_eps,
+                                kl_beta=args.kl_beta,
+                                norm_len=norm_len,
+                                weight_scale=weight_scale,
+                            )
                             mb_loss.backward()
 
                             ep_loss += float(mb_loss.item())
-                            ep_kl += (
-                                float((kl * sub_mask).sum().item() / sub_mask.sum().clamp(min=1.0).item())
-                                * weight_scale
-                            )
+                            ep_kl += mb_kl
                             del (
                                 sub_inputs,
                                 sub_comp,
@@ -1460,14 +1650,12 @@ def main():
                                 ref_lp,
                                 pol_lp,
                                 old_lp,
-                                ratio,
-                                clipped_ratio,
-                                pg_obj,
-                                log_ratio,
-                                kl,
-                                token_loss,
                                 mb_loss,
                             )
+
+                        if ppo_ep == 0 and old_lp_chunks is not None:
+                            old_lp_all_cpu = torch.cat(old_lp_chunks, dim=0)
+                            old_lp_chunks.clear()
 
                         grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
                         optim.step()
@@ -1475,6 +1663,8 @@ def main():
                         total_kl_val = ep_kl
                         break
                     except torch.cuda.OutOfMemoryError:
+                        if old_lp_chunks is not None:
+                            old_lp_chunks.clear()
                         optim.zero_grad(set_to_none=True)
                         torch.cuda.empty_cache()
                         if cur_grad_ckpt and cur_mb <= 1 and cur_lp_chunk <= 32:

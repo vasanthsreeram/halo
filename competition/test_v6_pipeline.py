@@ -1,6 +1,7 @@
 """Comprehensive CPU unit tests for the v6 tone-invariant data, MCAR v4 RLVR, eval, and SFT config pipeline."""
 
 import ast
+import copy
 import dataclasses
 import json
 import math
@@ -21,7 +22,13 @@ import yaml
 from peft import LoraConfig, get_peft_model
 from ruamel.yaml import YAML
 from torch import nn
-from transformers import AutoProcessor  # noqa: F401
+from transformers import (  # noqa: F401
+    AutoProcessor,
+    LogitsProcessorList,
+    RepetitionPenaltyLogitsProcessor,
+    TemperatureLogitsWarper,
+    TopPLogitsWarper,
+)
 from trl import ModelConfig, SFTConfig
 
 # Host dev environments with transformers 4.x lack transformers 5.x's Gemma 4 AutoModelForMultimodalLM class.
@@ -47,13 +54,19 @@ from competition.tone_augment import (  # noqa: E402
     estimate_median_f0,
 )
 from competition.train_rlvr_diar import (  # noqa: E402
+    GreedyAnchorMixedLogitsProcessor,
     MaskedPLEAdapter,
     _build_curriculum_pool,
+    _generate_completions_oom_safe,
+    _repeat_batch,
     attach_ple_adapter,
     build_completion_mask,
     collect_ple_active_ids,
+    compute_grpo_ppo_loss,
     compute_mcar_reward,
     format_step_log,
+    make_greedy_anchor_processor_factory,
+    per_token_logprobs,
     score_rollouts_parallel,
 )
 
@@ -931,6 +944,492 @@ def test_collect_ple_active_ids_and_gemma4_peft_merge() -> None:
             assert float((reloaded_logits - merged_logits).abs().max().item()) < 1e-5
 
 
+def _make_tiny_gemma4_peft(seed: int = 77, *, num_layers: int = 4, num_kv_shared: int = 2):
+    torch.manual_seed(seed)
+    layer_types = ["sliding_attention" if (i % 2 == 0) else "full_attention" for i in range(num_layers)]
+    tcfg = transformers.Gemma4TextConfig(
+        vocab_size=64,
+        vocab_size_per_layer_input=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=num_layers,
+        num_kv_shared_layers=num_kv_shared,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        global_head_dim=8,
+        hidden_size_per_layer_input=8,
+        layer_types=layer_types,
+        pad_token_id=0,
+    )
+    base_m = transformers.Gemma4ForCausalLM(tcfg)
+    pm = get_peft_model(
+        base_m,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, bias="none", target_modules="all-linear", task_type="CAUSAL_LM"),
+    )
+    return pm
+
+
+def test_greedy_anchor_mixed_logits_processor_and_chunking() -> None:
+    torch.manual_seed(2026)
+    group_size = 4
+    num_clips = 3
+    total_b = num_clips * group_size
+    vocab_size = 64
+    seq_len = 10
+    temp = 0.65
+    top_p = 0.95
+    anc_rp = 1.10
+    samp_rp = 1.08
+
+    # Construct input_ids with left padding (0s), repeated tokens, and mixed positive/negative logits.
+    pad_lens = torch.tensor([0, 0, 0, 0, 3, 3, 3, 3, 2, 2, 2, 2], dtype=torch.long)
+    input_ids = torch.randint(1, vocab_size, (total_b, seq_len), dtype=torch.long)
+    for r in range(total_b):
+        pl = int(pad_lens[r].item())
+        if pl > 0:
+            input_ids[r, :pl] = 0
+        # Duplicate a real token to verify repetition penalty is applied at most once per unique token.
+        input_ids[r, -1] = input_ids[r, -2]
+    raw_scores = torch.randn((total_b, vocab_size), dtype=torch.float32) * 3.0
+
+    proc = GreedyAnchorMixedLogitsProcessor(
+        group_size=group_size,
+        temperature=temp,
+        top_p=top_p,
+        anchor_repetition_penalty=anc_rp,
+        sample_repetition_penalty=samp_rp,
+        chunk_start_idx=0,
+        prompt_ignore_length=pad_lens.clone(),
+    )
+    out_full = proc(input_ids, raw_scores)
+    assert out_full.shape == raw_scores.shape
+
+    # Exact parity vs HuggingFace reference processors on every single row!
+    hf_anc_rp = RepetitionPenaltyLogitsProcessor(anc_rp, prompt_ignore_length=pad_lens.clone())
+    hf_samp_rp = RepetitionPenaltyLogitsProcessor(samp_rp, prompt_ignore_length=pad_lens.clone())
+    hf_temp = TemperatureLogitsWarper(temp)
+    hf_top_p = TopPLogitsWarper(top_p)
+
+    ref_anc_scores = hf_anc_rp(input_ids, raw_scores.clone())
+    ref_samp_scores = hf_top_p(input_ids, hf_temp(input_ids, hf_samp_rp(input_ids, raw_scores.clone())))
+
+    for r in range(total_b):
+        if r % group_size == 0:
+            expected_best = int(ref_anc_scores[r].argmax().item())
+            finite_idx = torch.nonzero(torch.isfinite(out_full[r]), as_tuple=False).flatten().tolist()
+            assert finite_idx == [expected_best], f"row {r} finite={finite_idx} != [{expected_best}]"
+            assert abs(float(out_full[r, expected_best]) - float(ref_anc_scores[r, expected_best])) < 1e-6
+            probs = torch.softmax(out_full[r], dim=-1)
+            assert abs(float(probs[expected_best]) - 1.0) < 1e-6
+            # Repeated multinomial draws must deterministically select expected_best every time.
+            draws = torch.multinomial(probs.unsqueeze(0).expand(64, -1), num_samples=1).flatten()
+            assert torch.all(draws == expected_best)
+        else:
+            ref_row = ref_samp_scores[r]
+            out_row = out_full[r]
+            assert torch.equal(torch.isfinite(out_row), torch.isfinite(ref_row)), f"top_p mask mismatch row {r}"
+            fin = torch.isfinite(ref_row)
+            assert float((out_row[fin] - ref_row[fin]).abs().max().item()) < 1e-5, f"sampled logit mismatch row {r}"
+
+    # Verify OOM chunk slicing with chunk_start_idx matches full-batch output bit-for-bit across all chunk sizes!
+    for chunk_bs in (1, 2, 3, 4, 5, 7):
+        chunks = []
+        for start in range(0, total_b, chunk_bs):
+            end = min(total_b, start + chunk_bs)
+            c_proc = GreedyAnchorMixedLogitsProcessor(
+                group_size=group_size,
+                temperature=temp,
+                top_p=top_p,
+                anchor_repetition_penalty=anc_rp,
+                sample_repetition_penalty=samp_rp,
+                chunk_start_idx=start,
+                prompt_ignore_length=pad_lens[start:end].clone(),
+            )
+            chunks.append(c_proc(input_ids[start:end], raw_scores[start:end]))
+        merged = torch.cat(chunks, dim=0)
+        assert torch.equal(merged, out_full), f"chunk_bs={chunk_bs} diverged from full-batch output!"
+
+    # End-to-end model.generate() verification on tiny Gemma4ForCausalLM + PeftModel with hostile generation_config.
+    if hasattr(transformers, "Gemma4TextConfig") and hasattr(transformers, "Gemma4ForCausalLM"):
+        pm = _make_tiny_gemma4_peft(seed=108, num_layers=2, num_kv_shared=0)
+        pm.eval()
+        pm.config.use_cache = True
+        # Poison generation_config with stale values to verify top_k=0/temperature=1.0/top_p=1.0/rp=1.0 override cleanly.
+        pm.generation_config.top_k = 5
+        pm.generation_config.top_p = 0.4
+        pm.generation_config.temperature = 2.5
+        pm.generation_config.repetition_penalty = 2.0
+        pm.generation_config.do_sample = True
+
+        uniq_ids = torch.tensor([[0, 0, 5, 11, 17, 23], [3, 9, 14, 19, 25, 31]], dtype=torch.long)
+        uniq_mask = torch.tensor([[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]], dtype=torch.long)
+        uniq_batch = {"input_ids": uniq_ids, "attention_mask": uniq_mask}
+        plen = int(uniq_ids.shape[1])
+
+        # Reference standalone greedy generation (do_sample=False, repetition_penalty=1.10).
+        with torch.inference_mode():
+            ref_greedy = pm.generate(
+                **uniq_batch,
+                max_new_tokens=10,
+                do_sample=False,
+                repetition_penalty=1.10,
+                pad_token_id=0,
+                eos_token_id=[63],
+            )[:, plen:]
+
+        rep_batch = _repeat_batch(uniq_batch, group_size, batch_dim=2)
+        factory = make_greedy_anchor_processor_factory(
+            group_size=group_size,
+            temperature=0.85,
+            top_p=0.95,
+            anchor_repetition_penalty=1.10,
+            sample_repetition_penalty=1.08,
+        )
+        fused_gen_kwargs = {
+            "max_new_tokens": 10,
+            "do_sample": True,
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "repetition_penalty": 1.0,
+            "pad_token_id": 0,
+            "eos_token_id": [63],
+        }
+
+        torch.manual_seed(111)
+        out_a, used_bs_a = _generate_completions_oom_safe(
+            pm, rep_batch, plen, 0, fused_gen_kwargs, max_chunk_bs=8, logits_processor_factory=factory
+        )
+        torch.manual_seed(999)
+        out_b, used_bs_b = _generate_completions_oom_safe(
+            pm, rep_batch, plen, 0, fused_gen_kwargs, max_chunk_bs=3, logits_processor_factory=factory
+        )
+        assert used_bs_a == 8 and used_bs_b == 3
+        assert out_a.shape == (8, 10) and out_b.shape == (8, 10)
+        # Anchor rows (0, 4) MUST match standalone greedy bit-for-bit across different seeds & OOM chunk splits!
+        assert torch.equal(out_a[0], ref_greedy[0]), "Clip 0 anchor mismatch vs standalone greedy!"
+        assert torch.equal(out_a[4], ref_greedy[1]), "Clip 1 anchor mismatch vs standalone greedy!"
+        assert torch.equal(out_b[0], ref_greedy[0]), "Chunked clip 0 anchor mismatch vs standalone greedy!"
+        assert torch.equal(out_b[4], ref_greedy[1]), "Chunked clip 1 anchor mismatch vs standalone greedy!"
+        # Sampled rows across different seeds should not all collapse identically to greedy.
+        samp_rows_a = torch.cat([out_a[1:4], out_a[5:8]], dim=0)
+        samp_rows_b = torch.cat([out_b[1:4], out_b[5:8]], dim=0)
+        assert not torch.equal(samp_rows_a, samp_rows_b), "Sampled rollouts unexpectedly deterministic across seeds!"
+
+
+def test_per_token_logprobs_logits_to_keep_parity() -> None:
+    if hasattr(transformers, "Gemma4TextConfig") and hasattr(transformers, "Gemma4ForCausalLM"):
+        for grad_ckpt in (False, True):
+            pm = _make_tiny_gemma4_peft(seed=512, num_layers=4, num_kv_shared=2)
+            ple = attach_ple_adapter(pm, active_ids=[0, 5, 11, 20, 21, 30], r=4, ple_scale=1.0)
+            with torch.no_grad():
+                ple.ple_B.fill_(0.05)
+            pm.config.use_cache = False
+            if grad_ckpt:
+                pm.enable_input_require_grads()
+                pm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+            prompt_ids = torch.tensor(
+                [
+                    [0, 0, 5, 6, 7, 8, 9, 10, 11, 12],
+                    [4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+                ],
+                dtype=torch.long,
+            )
+            prompt_mask = torch.tensor(
+                [
+                    [0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+                    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                ],
+                dtype=torch.long,
+            )
+            comp_ids = torch.tensor(
+                [
+                    [20, 21, 22, 23, 1, 0, 0],
+                    [30, 31, 32, 33, 34, 35, 1],
+                ],
+                dtype=torch.long,
+            )
+            comp_mask = torch.tensor(
+                [
+                    [1, 1, 1, 1, 1, 0, 0],
+                    [1, 1, 1, 1, 1, 1, 1],
+                ],
+                dtype=torch.long,
+            )
+            full_inputs = {
+                "input_ids": torch.cat([prompt_ids, comp_ids], dim=1),
+                "attention_mask": torch.cat([prompt_mask, comp_mask], dim=1),
+            }
+            plen = int(prompt_ids.shape[1])
+            clen = int(comp_ids.shape[1])
+
+            # Confirm Gemma4 + PeftModel honors logits_to_keep and returns exactly [B, clen + 1, V].
+            pm.eval()
+            with torch.no_grad():
+                sliced_out = pm(**full_inputs, logits_to_keep=clen + 1)
+                assert sliced_out.logits.shape == (2, clen + 1, 64), f"Unexpected logits shape: {sliced_out.logits.shape}"
+
+            # Full-sequence reference forward + backward.
+            pm.train()
+            pm.zero_grad(set_to_none=True)
+            full_logits = pm(**full_inputs).logits[:, plen - 1 : -1, :].float()
+            ref_lp = -nn.functional.cross_entropy(
+                full_logits.reshape(-1, 64),
+                comp_ids.reshape(-1),
+                reduction="none",
+            ).view(comp_ids.shape)
+            (ref_lp * comp_mask.float()).sum().backward()
+            ref_grads = {n: p.grad.detach().clone() for n, p in pm.named_parameters() if p.requires_grad and p.grad is not None}
+
+            # Optimized per_token_logprobs (with logits_to_keep=comp_len+1) forward + backward.
+            pm.zero_grad(set_to_none=True)
+            opt_lp = per_token_logprobs(pm, full_inputs, plen, comp_ids, chunk_size=16)
+            (opt_lp * comp_mask.float()).sum().backward()
+            opt_grads = {n: p.grad.detach().clone() for n, p in pm.named_parameters() if p.requires_grad and p.grad is not None}
+
+            lp_err = float((opt_lp - ref_lp).abs().max().item())
+            assert lp_err < 1e-5, f"grad_ckpt={grad_ckpt} logprob max_abs_err={lp_err}"
+            assert set(opt_grads.keys()) == set(ref_grads.keys())
+            max_grad_err = max(float((opt_grads[n] - ref_grads[n]).abs().max().item()) for n in ref_grads)
+            assert max_grad_err < 1e-4, f"grad_ckpt={grad_ckpt} grad max_abs_err={max_grad_err}"
+
+            # Empty completion edge case.
+            empty_comp = torch.empty((2, 0), dtype=torch.long)
+            empty_lp = per_token_logprobs(pm, full_inputs, plen, empty_comp)
+            assert empty_lp.shape == (2, 0)
+
+    # Verify fallback on models that reject or ignore logits_to_keep.
+    torch.manual_seed(9)
+    full_seq_logits = torch.randn((2, 12, 32), dtype=torch.float32)
+    dummy_comp = torch.randint(0, 32, (2, 5), dtype=torch.long)
+    dummy_inputs = {"input_ids": torch.randint(0, 32, (2, 12), dtype=torch.long)}
+
+    class NoKeepArgModel:
+        def __call__(self, input_ids):
+            return type("Out", (), {"logits": full_seq_logits})()
+
+    class IgnoreKeepArgModel:
+        def __call__(self, input_ids, logits_to_keep=0):
+            return type("Out", (), {"logits": full_seq_logits})()
+
+    class HonorKeepArgModel:
+        def __call__(self, input_ids, logits_to_keep=0):
+            return type("Out", (), {"logits": full_seq_logits[:, -logits_to_keep:, :]})()
+
+    lp_no_arg = per_token_logprobs(NoKeepArgModel(), dummy_inputs, prompt_len=7, completion_ids=dummy_comp)
+    lp_ignored = per_token_logprobs(IgnoreKeepArgModel(), dummy_inputs, prompt_len=7, completion_ids=dummy_comp)
+    lp_honored = per_token_logprobs(HonorKeepArgModel(), dummy_inputs, prompt_len=7, completion_ids=dummy_comp)
+    assert torch.allclose(lp_no_arg, lp_honored, atol=1e-6)
+    assert torch.allclose(lp_ignored, lp_honored, atol=1e-6)
+
+
+def test_ppo_epoch0_old_lp_detach_parity() -> None:
+    if not (hasattr(transformers, "Gemma4TextConfig") and hasattr(transformers, "Gemma4ForCausalLM")):
+        return
+
+    pm_ref = _make_tiny_gemma4_peft(seed=303, num_layers=4, num_kv_shared=2)
+    pm_ref.config.use_cache = False
+    pm_opt = copy.deepcopy(pm_ref)
+    pm_oom = copy.deepcopy(pm_ref)
+
+    torch.manual_seed(404)
+    active_b, plen, clen = 6, 8, 6
+    prompt_ids = torch.randint(1, 60, (active_b, plen), dtype=torch.long)
+    comp_ids = torch.randint(1, 60, (active_b, clen), dtype=torch.long)
+    prompt_mask = torch.ones((active_b, plen), dtype=torch.long)
+    comp_mask = torch.ones((active_b, clen), dtype=torch.float32)
+    comp_mask[0, -2:] = 0.0
+    comp_mask[3, -1:] = 0.0
+    full_cpu = {
+        "input_ids": torch.cat([prompt_ids, comp_ids], dim=1),
+        "attention_mask": torch.cat([prompt_mask, comp_mask.long()], dim=1),
+    }
+    adv_flat = torch.tensor([0.8, -0.5, 0.2, -0.3, 0.4, -0.6], dtype=torch.float32)
+
+    # Precompute shared ref_lp once.
+    pm_ref.eval()
+    with torch.inference_mode(), pm_ref.disable_adapter():
+        ref_lp_all = per_token_logprobs(pm_ref, full_cpu, plen, comp_ids, chunk_size=16)
+
+    clip_eps, kl_beta, norm_len = 0.2, 0.035, 64.0
+    mb_ref = 3
+
+    # Baseline path: separate precomputed old_lp pass before PPO epochs (same micro-batch size).
+    with torch.inference_mode():
+        old_lp_precomputed = torch.cat(
+            [
+                per_token_logprobs(
+                    pm_ref,
+                    {k: v[s : min(active_b, s + mb_ref)] for k, v in full_cpu.items()},
+                    plen,
+                    comp_ids[s : min(active_b, s + mb_ref)],
+                    chunk_size=16,
+                )
+                for s in range(0, active_b, mb_ref)
+            ],
+            dim=0,
+        )
+
+    params_ref = [p for p in pm_ref.parameters() if p.requires_grad]
+    params_opt = [p for p in pm_opt.parameters() if p.requires_grad]
+    params_oom = [p for p in pm_oom.parameters() if p.requires_grad]
+    opt_ref = torch.optim.AdamW(params_ref, lr=1e-2, weight_decay=0.01)
+    opt_opt = torch.optim.AdamW(params_opt, lr=1e-2, weight_decay=0.01)
+    opt_oom = torch.optim.AdamW(params_oom, lr=1e-2, weight_decay=0.01)
+
+    # Run 2 PPO epochs on baseline.
+    ref_ep_losses: list[float] = []
+    ref_ep0_grads: list[torch.Tensor] = []
+    for ppo_ep in range(2):
+        opt_ref.zero_grad(set_to_none=True)
+        ep_loss = 0.0
+        for start in range(0, active_b, mb_ref):
+            end = min(active_b, start + mb_ref)
+            sub_inp = {k: v[start:end] for k, v in full_cpu.items()}
+            pm_ref.train()
+            pol_lp = per_token_logprobs(pm_ref, sub_inp, plen, comp_ids[start:end], chunk_size=16)
+            mb_loss, _ = compute_grpo_ppo_loss(
+                pol_lp,
+                old_lp_precomputed[start:end],
+                ref_lp_all[start:end],
+                adv_flat[start:end].unsqueeze(1),
+                comp_mask[start:end],
+                clip_eps=clip_eps,
+                kl_beta=kl_beta,
+                norm_len=norm_len,
+                weight_scale=float(end - start) / float(active_b),
+            )
+            mb_loss.backward()
+            ep_loss += float(mb_loss.item())
+        if ppo_ep == 0:
+            ref_ep0_grads = [p.grad.detach().clone() for p in params_ref]
+        torch.nn.utils.clip_grad_norm_(params_ref, 1.0)
+        opt_ref.step()
+        ref_ep_losses.append(ep_loss)
+
+    # Optimized path (identical micro-batch size): bit-exact loss, grads, old_lp, and post-2-epoch weights.
+    opt_ep_losses: list[float] = []
+    opt_ep0_grads: list[torch.Tensor] = []
+    old_lp_all_opt: torch.Tensor | None = None
+    for ppo_ep in range(2):
+        opt_opt.zero_grad(set_to_none=True)
+        ep_loss = 0.0
+        old_lp_chunks: list[torch.Tensor] | None = [] if ppo_ep == 0 else None
+        for start in range(0, active_b, mb_ref):
+            end = min(active_b, start + mb_ref)
+            sub_inp = {k: v[start:end] for k, v in full_cpu.items()}
+            pm_opt.train()
+            pol_lp = per_token_logprobs(pm_opt, sub_inp, plen, comp_ids[start:end], chunk_size=16)
+            if ppo_ep == 0:
+                old_lp = pol_lp.detach()
+                if old_lp_chunks is not None:
+                    old_lp_chunks.append(old_lp.cpu())
+            else:
+                assert old_lp_all_opt is not None
+                old_lp = old_lp_all_opt[start:end]
+            mb_loss, _ = compute_grpo_ppo_loss(
+                pol_lp,
+                old_lp,
+                ref_lp_all[start:end],
+                adv_flat[start:end].unsqueeze(1),
+                comp_mask[start:end],
+                clip_eps=clip_eps,
+                kl_beta=kl_beta,
+                norm_len=norm_len,
+                weight_scale=float(end - start) / float(active_b),
+            )
+            mb_loss.backward()
+            ep_loss += float(mb_loss.item())
+        if ppo_ep == 0 and old_lp_chunks is not None:
+            old_lp_all_opt = torch.cat(old_lp_chunks, dim=0)
+            old_lp_chunks.clear()
+        if ppo_ep == 0:
+            opt_ep0_grads = [p.grad.detach().clone() for p in params_opt]
+        torch.nn.utils.clip_grad_norm_(params_opt, 1.0)
+        opt_opt.step()
+        opt_ep_losses.append(ep_loss)
+
+    assert old_lp_all_opt is not None and old_lp_all_opt.shape == old_lp_precomputed.shape
+    assert float((old_lp_all_opt - old_lp_precomputed).abs().max().item()) < 1e-6
+    for ep in range(2):
+        assert abs(opt_ep_losses[ep] - ref_ep_losses[ep]) < 1e-6, (
+            f"PPO epoch {ep} loss mismatch: {opt_ep_losses[ep]} vs {ref_ep_losses[ep]}"
+        )
+    max_g_err = max(float((g1 - g2).abs().max().item()) for g1, g2 in zip(opt_ep0_grads, ref_ep0_grads, strict=True))
+    assert max_g_err < 1e-6, f"PPO epoch 0 grad max_abs_err={max_g_err}"
+    max_w_err = max(float((p1 - p2).abs().max().item()) for p1, p2 in zip(params_opt, params_ref, strict=True))
+    assert max_w_err < 1e-6, f"Post-2-epoch weight max_abs_err={max_w_err}"
+
+    # Verify OOM retry inside ppo_ep == 0 cleanly resets old_lp_chunks and recovers with zero state corruption!
+    old_lp_all_oom: torch.Tensor | None = None
+    simulated_oom_once = False
+    mb_oom = 3
+    oom_ep_losses: list[float] = []
+    oom_ep0_grads: list[torch.Tensor] = []
+    for ppo_ep in range(2):
+        while True:
+            opt_oom.zero_grad(set_to_none=True)
+            ep_loss = 0.0
+            old_lp_chunks_oom: list[torch.Tensor] | None = [] if ppo_ep == 0 else None
+            try:
+                for start in range(0, active_b, mb_oom):
+                    end = min(active_b, start + mb_oom)
+                    sub_inp = {k: v[start:end] for k, v in full_cpu.items()}
+                    pm_oom.train()
+                    pol_lp = per_token_logprobs(pm_oom, sub_inp, plen, comp_ids[start:end], chunk_size=16)
+                    if ppo_ep == 0:
+                        old_lp = pol_lp.detach()
+                        if old_lp_chunks_oom is not None:
+                            old_lp_chunks_oom.append(old_lp.cpu())
+                        if not simulated_oom_once and start == 0:
+                            simulated_oom_once = True
+                            raise RuntimeError("SIMULATED_OOM")
+                    else:
+                        assert old_lp_all_oom is not None
+                        old_lp = old_lp_all_oom[start:end]
+                    mb_loss, _ = compute_grpo_ppo_loss(
+                        pol_lp,
+                        old_lp,
+                        ref_lp_all[start:end],
+                        adv_flat[start:end].unsqueeze(1),
+                        comp_mask[start:end],
+                        clip_eps=clip_eps,
+                        kl_beta=kl_beta,
+                        norm_len=norm_len,
+                        weight_scale=float(end - start) / float(active_b),
+                    )
+                    mb_loss.backward()
+                    ep_loss += float(mb_loss.item())
+                if ppo_ep == 0 and old_lp_chunks_oom is not None:
+                    old_lp_all_oom = torch.cat(old_lp_chunks_oom, dim=0)
+                    old_lp_chunks_oom.clear()
+                if ppo_ep == 0:
+                    oom_ep0_grads = [p.grad.detach().clone() for p in params_oom]
+                torch.nn.utils.clip_grad_norm_(params_oom, 1.0)
+                opt_oom.step()
+                oom_ep_losses.append(ep_loss)
+                break
+            except RuntimeError as exc:
+                if str(exc) != "SIMULATED_OOM":
+                    raise
+                if old_lp_chunks_oom is not None:
+                    old_lp_chunks_oom.clear()
+                opt_oom.zero_grad(set_to_none=True)
+                mb_oom = 2
+
+    assert simulated_oom_once
+    assert old_lp_all_oom is not None and old_lp_all_oom.shape == old_lp_precomputed.shape
+    assert float((old_lp_all_oom - old_lp_precomputed).abs().max().item()) < 1e-6
+    for ep in range(2):
+        assert abs(oom_ep_losses[ep] - ref_ep_losses[ep]) < 1e-6
+    max_oom_g_err = max(float((g1 - g2).abs().max().item()) for g1, g2 in zip(oom_ep0_grads, ref_ep0_grads, strict=True))
+    assert max_oom_g_err < 1e-6, f"OOM-recovered PPO epoch 0 grad max_abs_err={max_oom_g_err}"
+    max_oom_w_err = max(float((p1 - p2).abs().max().item()) for p1, p2 in zip(params_oom, params_ref, strict=True))
+    assert max_oom_w_err < 1e-5, f"OOM-recovered post-2-epoch weight max_abs_err={max_oom_w_err}"
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -942,6 +1441,9 @@ def main() -> None:
         test_v6_sft_yaml_schema_validation,
         test_masked_ple_adapter_lifecycle_and_merge,
         test_collect_ple_active_ids_and_gemma4_peft_merge,
+        test_greedy_anchor_mixed_logits_processor_and_chunking,
+        test_per_token_logprobs_logits_to_keep_parity,
+        test_ppo_epoch0_old_lp_detach_parity,
     ]
     for fn in tests:
         fn()
