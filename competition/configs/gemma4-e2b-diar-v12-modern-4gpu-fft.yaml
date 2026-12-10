@@ -34,7 +34,7 @@ optim: adamw_torch_fused
 tf32: true
 learning_rate: 1.5e-05
 lr_scheduler_type: cosine
-warmup_ratio: 0.05
+warmup_steps: 150
 weight_decay: 0.01
 
 save_strategy: steps
