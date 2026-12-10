@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
+from datasets import concatenate_datasets, load_dataset
 from huggingface_hub import HfApi, hf_hub_download
 from peft import LoraConfig, PeftModel, get_peft_model
 from scipy.optimize import linear_sum_assignment
@@ -943,7 +943,7 @@ def _build_curriculum_pool(
             n_segs = len(meta.get("segments", []))
             if n_segs >= 2:
                 single_multi_turn.append(idx)
-            elif src in ("ami_sdm", "notsofar_sc"):
+            elif src in ("ami_sdm", "notsofar_sc", "libri_clean_1spk"):
                 single_other.append(idx)
             continue
         if n_spk < 2:
@@ -1000,6 +1000,28 @@ def _build_curriculum_pool(
             pool.append(multi_pool[mi % len(multi_pool)])
             mi += 1
     return pool
+
+
+def _load_and_concat_extra_dataset(ds, extra_parquet_dir: str):
+    """Load an optional extra Parquet dir/file or HF dataset and concatenate with aligned features."""
+    extra_spec = (extra_parquet_dir or "").strip()
+    if not extra_spec:
+        return ds
+    extra_path = Path(extra_spec)
+    if extra_path.is_file():
+        extra_ds = load_dataset("parquet", data_files=str(extra_path), split="train")
+    elif extra_path.is_dir():
+        extra_ds = load_dataset("parquet", data_files=str(extra_path / "*.parquet"), split="train")
+    else:
+        extra_ds = load_dataset(extra_spec, split="train")
+    common_cols = [c for c in ds.column_names if c in extra_ds.column_names]
+    if len(common_cols) < len(ds.column_names):
+        ds = ds.select_columns(common_cols)
+    if extra_ds.column_names != ds.column_names:
+        extra_ds = extra_ds.select_columns(ds.column_names)
+    if extra_ds.features != ds.features:
+        extra_ds = extra_ds.cast(ds.features)
+    return concatenate_datasets([ds, extra_ds])
 
 
 def _repeat_batch(batch_dict: dict, repeats: int, batch_dim: int) -> dict:
@@ -1165,6 +1187,7 @@ def main():
     parser.add_argument("--base-model", type=str, default="google/gemma-4-E2B-it")
     parser.add_argument("--sft-adapter", type=str, required=True)
     parser.add_argument("--train-parquet-dir", type=str, required=True)
+    parser.add_argument("--extra-parquet-dir", type=str, default="")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=240)
     parser.add_argument("--clips-per-step", type=int, default=8)
@@ -1189,6 +1212,7 @@ def main():
     parser.add_argument("--greedy-anchor", action="store_true", default=True)
     parser.add_argument("--no-greedy-anchor", dest="greedy_anchor", action="store_false")
     parser.add_argument("--real-meeting-ratio", type=float, default=0.68)
+    parser.add_argument("--single-ratio", type=float, default=0.14)
     parser.add_argument("--grad-ckpt", action="store_true", default=None)
     parser.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false")
     parser.add_argument("--save-every", type=int, default=20)
@@ -1237,14 +1261,27 @@ def main():
             ds = load_dataset("parquet", data_files=str(Path(args.train_parquet_dir) / "*.parquet"), split="train")
         else:
             ds = load_dataset(args.train_parquet_dir, split="train")
+        if args.extra_parquet_dir:
+            base_n = len(ds)
+            ds = _load_and_concat_extra_dataset(ds, args.extra_parquet_dir)
+            sys.stdout.write(
+                f"EXTRA_PARQUET_CONCAT extra={args.extra_parquet_dir} "
+                f"base_n={base_n} extra_n={len(ds) - base_n} total_n={len(ds)}\n"
+            )
+            sys.stdout.flush()
 
-        audio_indices = _build_curriculum_pool(ds, args.seed, args.real_meeting_ratio, real_single_ratio=0.14)
+        audio_indices = _build_curriculum_pool(
+            ds,
+            args.seed,
+            args.real_meeting_ratio,
+            real_single_ratio=args.single_ratio,
+        )
         sys.stdout.write(
             f"MCAR_DRGRPO_V4_POOL n={len(audio_indices)} / {len(ds)} "
             f"clips_per_step={args.clips_per_step} G={args.group_size} mb={args.micro_batch_size} "
             f"ref_mb={args.ref_micro_batch_size} lp_chunk={args.logprob_chunk} score_workers={args.score_workers} "
             f"tone_aug={args.tone_aug_prob} greedy_anchor={args.greedy_anchor} grad_ckpt={args.grad_ckpt} "
-            f"gpu_vram={total_vram_gb:.1f}GB real_ratio={args.real_meeting_ratio}\n"
+            f"gpu_vram={total_vram_gb:.1f}GB real_ratio={args.real_meeting_ratio} single_ratio={args.single_ratio}\n"
         )
         sys.stdout.flush()
 
