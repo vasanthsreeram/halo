@@ -10,6 +10,7 @@ import random
 import re
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -38,7 +39,8 @@ if not hasattr(sys.modules["transformers"], "AutoModelForMultimodalLM"):
 from safetensors.torch import load_file as safetensors_load_file  # noqa: E402
 from safetensors.torch import save_file as safetensors_save_file  # noqa: E402
 
-from competition.blend_checkpoints import blend_safetensors_models  # noqa: E402
+from competition.blend_checkpoints import blend_safetensors_models
+from competition.build_precision_parallel_dataset import build_precision_parallel_rows  # noqa: E402
 from competition.build_v6_tone_invariant_dataset import (  # noqa: E402
     DEFAULT_LIBRI_K_COUNTS,
     _select_evenly_spaced_shards,
@@ -1791,6 +1793,69 @@ def test_blend_safetensors_models_sharded_and_single() -> None:
         assert torch.allclose(s2["layer2.weight"], torch.full((3, 5), 12.5), atol=1e-5)
 
 
+def test_v11_precision_parallel_and_mcar_v5() -> None:
+    """Verify Stage-11 parallel/delayed-sparse builder and MCAR v5 smooth-DER/onset/overshoot/conf penalties."""
+    # 1. Verify MCAR v5 penalties on delayed-onset hallucination, timestamp overshoot, and speaker confusion.
+    meta = {
+        "duration_sec": 16.0,
+        "segments": [
+            {"speaker": "spk1", "start": 6.5, "end": 9.0, "text": "hello world today"},
+            {"speaker": "spk2", "start": 12.0, "end": 14.5, "text": "good morning everyone"},
+        ],
+    }
+    clean_pred = "[06.5-09.0] <spk1> hello world today\n[12.0-14.5] <spk2> good morning everyone"
+    hall_pred = (
+        "[00.1-03.5] <spk1> um okay\n"
+        "[06.5-09.0] <spk1> hello world today\n"
+        "[12.0-17.2] <spk2> good morning everyone"
+    )
+    r_clean, st_clean = compute_mcar_reward(clean_pred, meta, fa_penalty=0.65, conf_penalty=0.35, smooth_der=True)
+    r_hall, st_hall = compute_mcar_reward(hall_pred, meta, fa_penalty=0.65, conf_penalty=0.35, smooth_der=True)
+    assert st_clean["der"] < 0.05 and st_clean["ts_overshoot"] == 0
+    assert st_hall["der_fa"] > 0.5 and st_hall["ts_overshoot"] == 1
+    assert r_clean - r_hall > 1.0, f"Expected strong smooth_der penalty gap, got {r_clean - r_hall:.3f}"
+
+    # Verify 5-tuple parallel worker parity.
+    par = score_rollouts_parallel([(clean_pred, meta, 0.65, 0.35, True), (hall_pred, meta, 0.65, 0.35, True)])
+    assert math.isclose(par[0][0], r_clean, abs_tol=1e-6)
+    assert math.isclose(par[1][0], r_hall, abs_tol=1e-6)
+
+    # 2. Verify Stage-11 synthetic pool builds parallel 2/3/4-spk long mixes + delayed-onset sparse clips cleanly.
+    sr = 16000
+    rng = random.Random(123)
+    fake_pool: dict[str, list[tuple[np.ndarray, str]]] = {}
+    for spk_i in range(8):
+        utts = []
+        for u_i in range(6):
+            dur = 2.5 if u_i < 2 else (5.0 + 0.5 * (u_i % 3))
+            t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+            sig = (0.15 * np.sin(2 * math.pi * (160 + 25 * spk_i) * t) * 32767.0).astype(np.int16)
+            words = " ".join(f"word{spk_i}_{u_i}_{w}" for w in range(10 if dur > 4.0 else 5))
+            utts.append((sig, words))
+        fake_pool[f"spk_{spk_i}"] = utts
+
+    rows = build_precision_parallel_rows(
+        fake_pool,
+        rng=rng,
+        n_parallel_3spk=4,
+        n_parallel_2spk=2,
+        n_parallel_4spk=2,
+        n_sparse_1spk=2,
+        n_sparse_2spk=2,
+        n_sparse_3spk=2,
+    )
+    assert len(rows) == 14
+    srcs = Counter(json.loads(r["meta"])["source"] for r in rows)
+    assert srcs["libri_parallel_long"] == 8
+    assert srcs["libri_delayed_sparse"] == 6
+    delayed_starts = [
+        min(s["start"] for s in json.loads(r["meta"])["segments"])
+        for r in rows
+        if json.loads(r["meta"])["source"] == "libri_delayed_sparse"
+    ]
+    assert max(delayed_starts) >= 1.5, f"Expected delayed leading silence >=1.5s, got {delayed_starts}"
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -1808,6 +1873,7 @@ def main() -> None:
         test_micro_sft_completion_masking_and_merge_kl_reset,
         test_score_clip_der_decomposition_and_fa_penalty,
         test_blend_safetensors_models_sharded_and_single,
+        test_v11_precision_parallel_and_mcar_v5,
     ]
     for fn in tests:
         fn()

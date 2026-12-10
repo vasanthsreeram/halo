@@ -116,8 +116,14 @@ def longest_error_burst(ref_words: list[str], hyp_words: list[str]) -> int:
     return best
 
 
-def compute_mcar_reward(pred_text: str, meta: dict, fa_penalty: float = 0.0) -> tuple[float, dict]:
-    """MCAR v4 verifiable reward: cpWER + tcpWER + agnostic WER - spk attribution gap + recall + DER + FA + count + format."""
+def compute_mcar_reward(
+    pred_text: str,
+    meta: dict,
+    fa_penalty: float = 0.0,
+    conf_penalty: float = 0.0,
+    smooth_der: bool = False,
+) -> tuple[float, dict]:
+    """MCAR v4/v5 verifiable reward: cpWER + tcpWER + agnostic WER - gap + recall + DER/FA/Conf + count + format."""
     dur = float(meta["duration_sec"])
     ref_segs = meta["segments"]
     hyp_segs = parse_predicted_segments(pred_text, dur)
@@ -173,6 +179,7 @@ def compute_mcar_reward(pred_text: str, meta: dict, fa_penalty: float = 0.0) -> 
 
     lines = [ln.strip() for ln in (pred_text or "").splitlines() if ln.strip()]
     bad_time_order = 0
+    ts_overshoot = 0
     if lines:
         norm_lines = [
             re.sub(r"\s+", " ", re.sub(r"^\s*\[[^\]]+\]\s*", "", ln.lower())).strip()
@@ -184,8 +191,12 @@ def compute_mcar_reward(pred_text: str, meta: dict, fa_penalty: float = 0.0) -> 
             m = LINE_RE.match(ln)
             if m:
                 fmt_matches += 1
-                if m.group(1) is not None and m.group(2) is not None and float(m.group(1)) >= float(m.group(2)):
-                    bad_time_order += 1
+                if m.group(1) is not None and m.group(2) is not None:
+                    t_s, t_e = float(m.group(1)), float(m.group(2))
+                    if t_s >= t_e:
+                        bad_time_order += 1
+                    if t_e > dur + 0.35:
+                        ts_overshoot += 1
         fmt_ratio = fmt_matches / len(lines)
     else:
         dup_ratio = 1.0
@@ -231,13 +242,27 @@ def compute_mcar_reward(pred_text: str, meta: dict, fa_penalty: float = 0.0) -> 
         + 0.35 * math.exp(-1.5 * agnostic_wer)
         - 0.30 * min(1.0, spk_attr_gap)
     )
-    r_der = 0.65 * max(0.0, 1.0 - der)
-    r_fa = -float(fa_penalty) * min(1.0, der_fa) if fa_penalty > 0.0 else 0.0
+    if smooth_der:
+        r_der = 0.95 * math.exp(-1.45 * der)
+        r_fa = -float(fa_penalty) * min(2.0, der_fa) if fa_penalty > 0.0 else 0.0
+    else:
+        r_der = 0.65 * max(0.0, 1.0 - der)
+        r_fa = -float(fa_penalty) * min(1.0, der_fa) if fa_penalty > 0.0 else 0.0
+    r_conf = -float(conf_penalty) * min(1.5, der_conf) if conf_penalty > 0.0 else 0.0
+    r_onset_overshoot = 0.0
+    if smooth_der:
+        if ts_overshoot > 0:
+            r_onset_overshoot -= 0.12 * min(3, ts_overshoot)
+        if ref_segs and hyp_segs:
+            min_ref_start = min(float(s["start"]) for s in ref_segs)
+            min_hyp_start = min(float(s["start"]) for s in hyp_segs)
+            if min_ref_start >= 1.2 and min_hyp_start < min_ref_start - 0.8:
+                r_onset_overshoot -= 0.22
     r_time = 0.25 * (float(np.mean(time_scores)) if time_scores else 0.0)
     r_cnt = 0.36 * cnt_exact - 0.30 * min(4.0, float(over_cnt)) - 0.16 * min(4.0, float(under_cnt))
     r_burst = -0.06 * max(0, max_burst - 2)
     r_logic = -0.45 * dup_ratio - 0.15 * min(3, bad_time_order) - 0.18 * min(4, spurious_leaks) + 0.10 * fmt_ratio
-    reward = r_sem + r_der + r_fa + r_time + r_cnt + r_burst + r_logic + r_bc_seg + r_recall
+    reward = r_sem + r_der + r_fa + r_conf + r_onset_overshoot + r_time + r_cnt + r_burst + r_logic + r_bc_seg + r_recall
     return float(reward), {
         "cp_wer": cp_wer,
         "tcp_wer": tcp_wer,
@@ -253,19 +278,28 @@ def compute_mcar_reward(pred_text: str, meta: dict, fa_penalty: float = 0.0) -> 
         "leak_hits": spurious_leaks,
         "excess_pbc": excess_pbc,
         "bc_rep_hits": bc_rep_hits,
+        "ts_overshoot": ts_overshoot,
         "reward": reward,
     }
 
 
-def _score_rollout_worker(item: tuple[str, dict] | tuple[str, dict, float]) -> tuple[float, dict]:
+def _score_rollout_worker(item: tuple) -> tuple[float, dict]:
     """Top-level picklable worker for multi-core ProcessPoolExecutor rollout scoring."""
+    if len(item) >= 5:
+        return compute_mcar_reward(
+            item[0],
+            item[1],
+            fa_penalty=float(item[2]),
+            conf_penalty=float(item[3]),
+            smooth_der=bool(item[4]),
+        )
     if len(item) >= 3:
         return compute_mcar_reward(item[0], item[1], fa_penalty=float(item[2]))
     return compute_mcar_reward(item[0], item[1])
 
 
 def score_rollouts_parallel(
-    items: list[tuple[str, dict]] | list[tuple[str, dict, float]],
+    items: list[tuple],
     pool: ProcessPoolExecutor | None = None,
     max_workers: int = 1,
 ) -> list[tuple[float, dict]]:
@@ -943,6 +977,7 @@ def _build_curriculum_pool(
     single_multi_turn: list[int] = []
     single_other: list[int] = []
     synth_multi: list[int] = []
+    synth_v11: list[int] = []
     for idx in range(len(ds)):
         meta = json.loads(ds[idx]["meta"])
         src = meta.get("source", "")
@@ -953,7 +988,7 @@ def _build_curriculum_pool(
             n_segs = len(meta.get("segments", []))
             if n_segs >= 2:
                 single_multi_turn.append(idx)
-            elif src in ("ami_sdm", "notsofar_sc", "libri_clean_1spk"):
+            elif src in ("ami_sdm", "notsofar_sc", "libri_clean_1spk", "libri_delayed_sparse"):
                 single_other.append(idx)
             continue
         if n_spk < 2:
@@ -963,6 +998,8 @@ def _build_curriculum_pool(
                 real_hard.append(idx)
             else:
                 real_std.append(idx)
+        elif src in ("libri_parallel_long", "libri_delayed_sparse"):
+            synth_v11.append(idx)
         else:
             synth_multi.append(idx)
 
@@ -972,6 +1009,19 @@ def _build_curriculum_pool(
     rng.shuffle(single_multi_turn)
     rng.shuffle(single_other)
     rng.shuffle(synth_multi)
+    rng.shuffle(synth_v11)
+
+    if synth_v11 and synth_multi:
+        strat_len = max(len(synth_multi), len(synth_v11) * 2)
+        blended_synth: list[int] = []
+        for pos in range(strat_len):
+            if pos % 2 == 0:
+                blended_synth.append(synth_v11[(pos // 2) % len(synth_v11)])
+            else:
+                blended_synth.append(synth_multi[(pos // 2) % len(synth_multi)])
+        synth_multi = blended_synth
+    elif synth_v11:
+        synth_multi = synth_v11
 
     # Combine multi-turn Libri/AMI k=1 clips into the anti-phantom-split single-speaker bucket.
     single_pool = single_multi_turn + single_other
@@ -1013,30 +1063,34 @@ def _build_curriculum_pool(
 
 
 def _load_and_concat_extra_dataset(ds, extra_parquet_dir: str):
-    """Load an optional extra Parquet dir/file or HF dataset and concatenate with aligned features."""
-    extra_spec = (extra_parquet_dir or "").strip()
-    if not extra_spec:
+    """Load one or more comma-separated extra Parquet dirs/files or HF datasets and concatenate with aligned features."""
+    specs = [s.strip() for s in (extra_parquet_dir or "").split(",") if s.strip()]
+    if not specs:
         return ds
-    extra_path = Path(extra_spec)
-    if extra_path.is_file():
-        extra_ds = load_dataset("parquet", data_files=str(extra_path), split="train")
-    elif extra_path.is_dir():
-        extra_ds = load_dataset("parquet", data_files=str(extra_path / "*.parquet"), split="train")
-    else:
-        extra_ds = load_dataset(extra_spec, split="train")
-    common_cols = [c for c in ds.column_names if c in extra_ds.column_names]
-    if len(common_cols) < len(ds.column_names):
-        ds = ds.select_columns(common_cols)
-    if extra_ds.column_names != ds.column_names:
-        extra_ds = extra_ds.select_columns(ds.column_names)
-    if extra_ds.features != ds.features:
-        extra_ds = extra_ds.cast(ds.features)
-    return concatenate_datasets([ds, extra_ds])
+    for extra_spec in specs:
+        extra_path = Path(extra_spec)
+        if extra_path.is_file():
+            extra_ds = load_dataset("parquet", data_files=str(extra_path), split="train")
+        elif extra_path.is_dir():
+            extra_ds = load_dataset("parquet", data_files=str(extra_path / "*.parquet"), split="train")
+        else:
+            extra_ds = load_dataset(extra_spec, split="train")
+        common_cols = [c for c in ds.column_names if c in extra_ds.column_names]
+        if len(common_cols) < len(ds.column_names):
+            ds = ds.select_columns(common_cols)
+        if extra_ds.column_names != ds.column_names:
+            extra_ds = extra_ds.select_columns(ds.column_names)
+        if extra_ds.features != ds.features:
+            extra_ds = extra_ds.cast(ds.features)
+        ds = concatenate_datasets([ds, extra_ds])
+    return ds
 
 
 MICRO_SFT_AUDIO_WEIGHTS: tuple[tuple[str, float], ...] = (
     ("real", 0.30),
     ("multi_ov", 0.22),
+    ("parallel_long", 0.18),
+    ("delayed_sparse", 0.16),
     ("aba", 0.20),
     ("clean_1spk", 0.13),
     ("heavy_ov", 0.10),
@@ -1044,12 +1098,14 @@ MICRO_SFT_AUDIO_WEIGHTS: tuple[tuple[str, float], ...] = (
 
 
 def _build_micro_sft_pools(ds, seed: int) -> tuple[dict[str, list[int]], list[int]]:
-    """Partition combined dataset into balanced 5-bucket Micro-SFT pools with stratified 2-5 spk multi_ov."""
+    """Partition combined dataset into balanced Micro-SFT pools with stratified 2-5 spk multi_ov and v11 pools."""
     meta_col = ds["meta"] if (hasattr(ds, "column_names") and "meta" in ds.column_names) else [row["meta"] for row in ds]
 
     buckets: dict[str, list[int]] = {
         "real": [],
         "multi_ov": [],
+        "parallel_long": [],
+        "delayed_sparse": [],
         "aba": [],
         "clean_1spk": [],
         "heavy_ov": [],
@@ -1066,6 +1122,10 @@ def _build_micro_sft_pools(ds, seed: int) -> tuple[dict[str, list[int]], list[in
             gsm8k.append(idx)
         elif src in ("ami_sdm", "notsofar_sc"):
             buckets["real"].append(idx)
+        elif src == "libri_parallel_long":
+            buckets["parallel_long"].append(idx)
+        elif src == "libri_delayed_sparse":
+            buckets["delayed_sparse"].append(idx)
         elif src in ("libri_aba_2spk", "libri_aba_3spk"):
             buckets["aba"].append(idx)
         elif src in ("libri_clean_1spk", "libri_1spk"):
@@ -1859,6 +1919,8 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=12)
     parser.add_argument("--kl-beta", type=float, default=0.035)
     parser.add_argument("--fa-penalty", type=float, default=0.0)
+    parser.add_argument("--conf-penalty", type=float, default=0.0)
+    parser.add_argument("--smooth-der", action="store_true", default=False)
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
@@ -2198,7 +2260,9 @@ def main():
             total_b = c_cnt * g
             decoded_texts = processor.batch_decode(comp_ids_cpu, skip_special_tokens=True)
             fa_pen = float(args.fa_penalty)
-            score_items = [(t, m, fa_pen) for t, m in zip(decoded_texts, all_metas_flat, strict=True)]
+            conf_pen = float(args.conf_penalty)
+            s_der = bool(args.smooth_der)
+            score_items = [(t, m, fa_pen, conf_pen, s_der) for t, m in zip(decoded_texts, all_metas_flat, strict=True)]
             scored = score_rollouts_parallel(score_items, pool=score_pool, max_workers=args.score_workers)
             rewards = [r for r, _st in scored]
             stats_list = [st for _r, st in scored]
