@@ -1819,10 +1819,25 @@ def test_v11_precision_parallel_and_mcar_v5() -> None:
     assert st_hall["der_fa"] > 0.5 and st_hall["ts_overshoot"] == 1
     assert r_clean - r_hall > 1.0, f"Expected strong smooth_der penalty gap, got {r_clean - r_hall:.3f}"
 
-    # Verify 5-tuple parallel worker parity.
+    # Verify 5-tuple & 6-tuple (clean_mwer_weight) parallel worker parity.
     par = score_rollouts_parallel([(clean_pred, meta, 0.65, 0.35, True), (hall_pred, meta, 0.65, 0.35, True)])
     assert math.isclose(par[0][0], r_clean, abs_tol=1e-6)
     assert math.isclose(par[1][0], r_hall, abs_tol=1e-6)
+
+    meta_1spk = {
+        "duration_sec": 6.0,
+        "segments": [{"speaker": "spk1", "start": 0.2, "end": 5.5, "text": " ".join(f"w{i}" for i in range(25))}],
+    }
+    p0 = f"[00.2-05.5] <spk1> {' '.join(f'w{i}' for i in range(25))}"
+    p1 = f"[00.2-05.5] <spk1> {' '.join(f'w{i}' for i in range(24))} wrongword"
+    r0_mwer, st0 = compute_mcar_reward(p0, meta_1spk, fa_penalty=0.65, conf_penalty=0.35, smooth_der=True, clean_mwer_weight=0.75)
+    r1_mwer, st1 = compute_mcar_reward(p1, meta_1spk, fa_penalty=0.65, conf_penalty=0.35, smooth_der=True, clean_mwer_weight=0.75)
+    assert st0["r_mwer"] > 0.74 and (st0["r_mwer"] - st1["r_mwer"]) > 0.30, (
+        f"Expected sharp MWER delta on 1/25 word error, got {st0['r_mwer'] - st1['r_mwer']:.3f}"
+    )
+    par6 = score_rollouts_parallel([(p0, meta_1spk, 0.65, 0.35, True, 0.75), (p1, meta_1spk, 0.65, 0.35, True, 0.75)])
+    assert math.isclose(par6[0][0], r0_mwer, abs_tol=1e-6)
+    assert math.isclose(par6[1][0], r1_mwer, abs_tol=1e-6)
 
     # 2. Verify Stage-11 synthetic pool builds parallel 2/3/4-spk long mixes + delayed-onset sparse clips cleanly.
     sr = 16000

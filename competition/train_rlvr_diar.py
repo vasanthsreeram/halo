@@ -122,8 +122,9 @@ def compute_mcar_reward(
     fa_penalty: float = 0.0,
     conf_penalty: float = 0.0,
     smooth_der: bool = False,
+    clean_mwer_weight: float = 0.0,
 ) -> tuple[float, dict]:
-    """MCAR v4/v5 verifiable reward: cpWER + tcpWER + agnostic WER - gap + recall + DER/FA/Conf + count + format."""
+    """MCAR v4/v5 verifiable reward: cpWER + tcpWER + agnostic WER - gap + recall + DER/FA/Conf + clean MWER + count."""
     dur = float(meta["duration_sec"])
     ref_segs = meta["segments"]
     hyp_segs = parse_predicted_segments(pred_text, dur)
@@ -249,6 +250,7 @@ def compute_mcar_reward(
         r_der = 0.65 * max(0.0, 1.0 - der)
         r_fa = -float(fa_penalty) * min(1.0, der_fa) if fa_penalty > 0.0 else 0.0
     r_conf = -float(conf_penalty) * min(1.5, der_conf) if conf_penalty > 0.0 else 0.0
+    r_mwer = float(clean_mwer_weight) * math.exp(-16.0 * cp_wer) if (clean_mwer_weight > 0.0 and len(ref_spks) == 1) else 0.0
     r_onset_overshoot = 0.0
     if smooth_der:
         if ts_overshoot > 0:
@@ -262,7 +264,20 @@ def compute_mcar_reward(
     r_cnt = 0.36 * cnt_exact - 0.30 * min(4.0, float(over_cnt)) - 0.16 * min(4.0, float(under_cnt))
     r_burst = -0.06 * max(0, max_burst - 2)
     r_logic = -0.45 * dup_ratio - 0.15 * min(3, bad_time_order) - 0.18 * min(4, spurious_leaks) + 0.10 * fmt_ratio
-    reward = r_sem + r_der + r_fa + r_conf + r_onset_overshoot + r_time + r_cnt + r_burst + r_logic + r_bc_seg + r_recall
+    reward = (
+        r_sem
+        + r_der
+        + r_fa
+        + r_conf
+        + r_mwer
+        + r_onset_overshoot
+        + r_time
+        + r_cnt
+        + r_burst
+        + r_logic
+        + r_bc_seg
+        + r_recall
+    )
     return float(reward), {
         "cp_wer": cp_wer,
         "tcp_wer": tcp_wer,
@@ -279,12 +294,22 @@ def compute_mcar_reward(
         "excess_pbc": excess_pbc,
         "bc_rep_hits": bc_rep_hits,
         "ts_overshoot": ts_overshoot,
+        "r_mwer": r_mwer,
         "reward": reward,
     }
 
 
 def _score_rollout_worker(item: tuple) -> tuple[float, dict]:
     """Top-level picklable worker for multi-core ProcessPoolExecutor rollout scoring."""
+    if len(item) >= 6:
+        return compute_mcar_reward(
+            item[0],
+            item[1],
+            fa_penalty=float(item[2]),
+            conf_penalty=float(item[3]),
+            smooth_der=bool(item[4]),
+            clean_mwer_weight=float(item[5]),
+        )
     if len(item) >= 5:
         return compute_mcar_reward(
             item[0],
@@ -1586,6 +1611,8 @@ def _run_micro_sft_warmstart(
     sys.stdout.write(
         f"MICRO_SFT_START steps={steps} lr={lr:.2e} bs={bs} grad_accum={grad_accum} eff_bs={bs * grad_accum} "
         f"real={len(audio_buckets.get('real', []))} multi_ov={len(audio_buckets.get('multi_ov', []))} "
+        f"parallel_long={len(audio_buckets.get('parallel_long', []))} "
+        f"delayed_sparse={len(audio_buckets.get('delayed_sparse', []))} "
         f"aba={len(audio_buckets.get('aba', []))} "
         f"clean_1spk={len(audio_buckets.get('clean_1spk', []))} heavy_ov={len(audio_buckets.get('heavy_ov', []))} "
         f"gsm8k={len(gsm8k_indices)} gsm_mbs={n_gsm_mbs}/{len(schedule)} tone_aug={tone_aug_prob}\n"
@@ -1921,6 +1948,7 @@ def main():
     parser.add_argument("--fa-penalty", type=float, default=0.0)
     parser.add_argument("--conf-penalty", type=float, default=0.0)
     parser.add_argument("--smooth-der", action="store_true", default=False)
+    parser.add_argument("--clean-mwer-weight", type=float, default=0.0)
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
@@ -2262,7 +2290,8 @@ def main():
             fa_pen = float(args.fa_penalty)
             conf_pen = float(args.conf_penalty)
             s_der = bool(args.smooth_der)
-            score_items = [(t, m, fa_pen, conf_pen, s_der) for t, m in zip(decoded_texts, all_metas_flat, strict=True)]
+            c_mwer = float(args.clean_mwer_weight)
+            score_items = [(t, m, fa_pen, conf_pen, s_der, c_mwer) for t, m in zip(decoded_texts, all_metas_flat, strict=True)]
             scored = score_rollouts_parallel(score_items, pool=score_pool, max_workers=args.score_workers)
             rewards = [r for r, _st in scored]
             stats_list = [st for _r, st in scored]
