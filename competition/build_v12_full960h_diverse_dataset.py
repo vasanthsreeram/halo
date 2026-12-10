@@ -423,69 +423,49 @@ def main() -> None:
     all_rows: list[dict] = []
     source_counts: Counter[str] = Counter()
 
-    # 2. LibriSpeech train-clean-100 + train-clean-360 (from local /vol/data/hf_librispeech).
-    dir_100 = args.libri_root / "all" / "train.clean.100"
-    dir_360 = args.libri_root / "all" / "train.clean.360"
-    pqs_100 = sorted(dir_100.glob("*.parquet")) if dir_100.is_dir() else []
-    pqs_360 = sorted(dir_360.glob("*.parquet")) if dir_360.is_dir() else []
-
-    if pqs_100 and args.n_libri_100 > 0:
-        r100, s100 = _collect_librispeech_split(
-            pqs_100, source="libri_clean_100", max_rows=args.n_libri_100, forbidden_speakers=forbidden_libri_spks, rng=rng
-        )
-        all_rows.extend(r100)
-        source_counts["libri_clean_100"] = len(r100)
-        sys.stdout.write(f"V12_LIBRI_100 rows={len(r100)} speakers={len(s100)}\n")
-        sys.stdout.flush()
-
-    if pqs_360 and args.n_libri_360 > 0:
-        # Sample evenly across all shards so every speaker in train-clean-360 is covered.
-        picked_360 = _select_evenly_spaced_paths(pqs_360, min(len(pqs_360), 48))
-        r360, s360 = _collect_librispeech_split(
-            picked_360, source="libri_clean_360", max_rows=args.n_libri_360, forbidden_speakers=forbidden_libri_spks, rng=rng
-        )
-        all_rows.extend(r360)
-        source_counts["libri_clean_360"] = len(r360)
-        sys.stdout.write(f"V12_LIBRI_360 rows={len(r360)} speakers={len(s360)}\n")
-        sys.stdout.flush()
-
-    # 3. LibriSpeech train-other-500 (download selected evenly-spaced shards cleanly to tmp & delete after decode).
-    if args.n_libri_500 > 0 and args.libri_500_shards > 0:
-        dir_500 = args.libri_root / "all" / "train.other.500"
-        local_500 = sorted(dir_500.glob("*.parquet")) if dir_500.is_dir() else []
-        if local_500:
-            picked_500 = _select_evenly_spaced_paths(local_500, args.libri_500_shards)
-            r500, s500 = _collect_librispeech_split(
-                picked_500, source="libri_other_500", max_rows=args.n_libri_500, forbidden_speakers=forbidden_libri_spks, rng=rng
+    # 2. LibriSpeech train-clean-100 + train-clean-360 (local /vol if present, else HF Hub fallback with auto-cleanup).
+    def _load_or_download_libri(split_name: str, source_tag: str, max_rows: int, max_shards: int) -> None:
+        if max_rows <= 0:
+            return
+        local_dir = args.libri_root / "all" / split_name
+        local_pqs = sorted(local_dir.glob("*.parquet")) if local_dir.is_dir() else []
+        if local_pqs:
+            picked = _select_evenly_spaced_paths(local_pqs, max_shards) if max_shards > 0 else local_pqs
+            rows_s, spks_s = _collect_librispeech_split(
+                picked, source=source_tag, max_rows=max_rows, forbidden_speakers=forbidden_libri_spks, rng=rng
             )
-            all_rows.extend(r500)
-            source_counts["libri_other_500"] = len(r500)
-            sys.stdout.write(f"V12_LIBRI_500_LOCAL rows={len(r500)} speakers={len(s500)}\n")
+            all_rows.extend(rows_s)
+            source_counts[source_tag] = len(rows_s)
+            sys.stdout.write(f"V12_{source_tag.upper()}_LOCAL rows={len(rows_s)} speakers={len(spks_s)}\n")
             sys.stdout.flush()
-        else:
-            tmp_500 = Path(tempfile.mkdtemp(prefix="v12_libri500_"))
-            try:
-                api = HfApi()
-                rfiles = api.list_repo_files("openslr/librispeech_asr", repo_type="dataset")
-                snames = _select_evenly_spaced_names(rfiles, "all/train.other.500/", args.libri_500_shards)
-                if snames:
-                    snapshot_download(
-                        repo_id="openslr/librispeech_asr",
-                        repo_type="dataset",
-                        local_dir=str(tmp_500),
-                        allow_patterns=snames,
-                        max_workers=8,
-                    )
-                    dl_500 = sorted((tmp_500 / "all" / "train.other.500").glob("*.parquet"))
-                    r500, s500 = _collect_librispeech_split(
-                        dl_500, source="libri_other_500", max_rows=args.n_libri_500, forbidden_speakers=forbidden_libri_spks, rng=rng
-                    )
-                    all_rows.extend(r500)
-                    source_counts["libri_other_500"] = len(r500)
-                    sys.stdout.write(f"V12_LIBRI_500_HUB rows={len(r500)} speakers={len(s500)}\n")
-                    sys.stdout.flush()
-            finally:
-                shutil.rmtree(tmp_500, ignore_errors=True)
+            return
+        tmp_dl = Path(tempfile.mkdtemp(prefix=f"v12_{source_tag}_"))
+        try:
+            api = HfApi()
+            rfiles = api.list_repo_files("openslr/librispeech_asr", repo_type="dataset")
+            snames = _select_evenly_spaced_names(rfiles, f"all/{split_name}/", max_shards)
+            if snames:
+                snapshot_download(
+                    repo_id="openslr/librispeech_asr",
+                    repo_type="dataset",
+                    local_dir=str(tmp_dl),
+                    allow_patterns=snames,
+                    max_workers=8,
+                )
+                dl_pqs = sorted((tmp_dl / "all" / split_name).glob("*.parquet"))
+                rows_s, spks_s = _collect_librispeech_split(
+                    dl_pqs, source=source_tag, max_rows=max_rows, forbidden_speakers=forbidden_libri_spks, rng=rng
+                )
+                all_rows.extend(rows_s)
+                source_counts[source_tag] = len(rows_s)
+                sys.stdout.write(f"V12_{source_tag.upper()}_HUB rows={len(rows_s)} speakers={len(spks_s)} shards={len(snames)}\n")
+                sys.stdout.flush()
+        finally:
+            shutil.rmtree(tmp_dl, ignore_errors=True)
+
+    _load_or_download_libri("train.clean.100", "libri_clean_100", args.n_libri_100, 0)
+    _load_or_download_libri("train.clean.360", "libri_clean_360", args.n_libri_360, 32)
+    _load_or_download_libri("train.other.500", "libri_other_500", args.n_libri_500, args.libri_500_shards)
 
     # 4. Non-LibriSpeech diverse real-world clean ASR (People's Speech clean + AMI IHM close-talk).
     r_ps = _collect_peoples_speech_rows(max_rows=args.n_peoples_speech, n_shards=args.peoples_speech_shards, rng=rng)
