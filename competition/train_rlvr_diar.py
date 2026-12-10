@@ -1013,7 +1013,21 @@ def _build_curriculum_pool(
             n_segs = len(meta.get("segments", []))
             if n_segs >= 2:
                 single_multi_turn.append(idx)
-            elif src in ("ami_sdm", "notsofar_sc", "libri_clean_1spk", "libri_delayed_sparse"):
+            elif src in (
+                "ami_sdm",
+                "notsofar_sc",
+                "libri_clean_1spk",
+                "libri_delayed_sparse",
+                "peoples_speech_clean",
+                "voxpopuli_en",
+                "loquacious_small",
+                "common_voice_17_en",
+                "libri_clean_100",
+                "libri_clean_360",
+                "libri_other_500",
+                "ami_ihm_clean",
+                "modern_delayed_sparse",
+            ):
                 single_other.append(idx)
             continue
         if n_spk < 2:
@@ -1023,7 +1037,12 @@ def _build_curriculum_pool(
                 real_hard.append(idx)
             else:
                 real_std.append(idx)
-        elif src in ("libri_parallel_long", "libri_delayed_sparse"):
+        elif src in (
+            "libri_parallel_long",
+            "libri_delayed_sparse",
+            "modern_parallel_mix",
+            "modern_delayed_sparse",
+        ):
             synth_v11.append(idx)
         else:
             synth_multi.append(idx)
