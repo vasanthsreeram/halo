@@ -17,10 +17,12 @@ gradient_checkpointing: false
 # + Real AMI/NOTSOFAR Meetings + v11 Precision/Parallel + GSM8K Retention (~42.7k).
 use_peft: false
 bf16: true
+# Keep embed_tokens.weight trainable so Halo's FSDP2 mixed-modality grad-presence guard
+# stays satisfied with gradient_checkpointing: false (25-30% faster on 4x H100!) while
+# keeping vision tower + PLE table frozen (PLE table stays pristine for Stage-12B PLE-LoRA RLVR).
 freeze_layers_patterns:
 - "model.vision_tower.*"
 - "model.embed_vision.*"
-- "model.language_model.embed_tokens.weight"
 - "model.language_model.embed_tokens_per_layer.weight"
 
 per_device_train_batch_size: 16
@@ -47,9 +49,9 @@ logging_steps: 20
 logging_first_step: true
 report_to: none
 remove_unused_columns: false
-dataloader_num_workers: 8
+dataloader_num_workers: 4
 dataloader_pin_memory: true
-dataloader_prefetch_factor: 4
+dataloader_prefetch_factor: 3
 seed: 42
 
 assistant_message_template: "<|turn>model\n"
