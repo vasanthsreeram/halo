@@ -3,6 +3,7 @@
 import ast
 import copy
 import dataclasses
+import io
 import json
 import math
 import multiprocessing
@@ -17,6 +18,7 @@ from pathlib import Path
 import datasets  # noqa: F401
 import numpy as np
 import peft  # noqa: F401
+import soundfile as sf
 import torch
 import transformers
 import yaml
@@ -40,7 +42,7 @@ from safetensors.torch import load_file as safetensors_load_file  # noqa: E402
 from safetensors.torch import save_file as safetensors_save_file  # noqa: E402
 
 from competition.blend_checkpoints import blend_safetensors_models
-from competition.build_precision_parallel_dataset import build_precision_parallel_rows  # noqa: E402
+from competition.build_precision_parallel_dataset import build_precision_parallel_rows
 from competition.build_v6_tone_invariant_dataset import (  # noqa: E402
     DEFAULT_LIBRI_K_COUNTS,
     _select_evenly_spaced_shards,
@@ -51,7 +53,9 @@ from competition.build_v6_tone_invariant_dataset import (  # noqa: E402
     sample_speakers_with_f0,
     synthesize_multiturn_tone_libri_rows,
 )
+from competition.build_v12_full960h_diverse_dataset import _make_clean_1spk_row
 from competition.eval_diarization_stt import decode_wav_bytes, score_clip  # noqa: E402
+from competition.eval_ood_benchmark import _decode_to_16k_mono  # noqa: E402
 from competition.eval_tone_invariance import aggregate_counterfactual_scores  # noqa: E402
 from competition.tone_augment import (  # noqa: E402
     TARGET_SR,
@@ -1856,6 +1860,33 @@ def test_v11_precision_parallel_and_mcar_v5() -> None:
     assert max(delayed_starts) >= 1.5, f"Expected delayed leading silence >=1.5s, got {delayed_starts}"
 
 
+def test_v12_clean_row_and_ood_resampler() -> None:
+    """Verify Stage-12 clean 1-spk row builder and OOD audio 16k resampler."""
+    sr = 16000
+    t = np.linspace(0.0, 4.0, sr * 4, endpoint=False, dtype=np.float32)
+    wav = 0.12 * np.sin(2.0 * math.pi * 220.0 * t).astype(np.float32)
+    rng = random.Random(42)
+    row = _make_clean_1spk_row(
+        wav,
+        "Hello World, this is a clean test!",
+        source="libri_clean_100",
+        meeting_id="test_m1",
+        speaker_id="spk_99",
+        rng=rng,
+    )
+    assert row is not None
+    meta = json.loads(row["meta"])
+    assert meta["num_speakers"] == 1 and meta["source"] == "libri_clean_100"
+    msgs = json.loads(row["messages"])
+    assert "<spk1> hello world this is a clean test" in msgs[1]["content"]
+    # Verify OOD resampler handles 24kHz -> 16kHz cleanly.
+    t24 = np.linspace(0.0, 1.0, 24000, endpoint=False, dtype=np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, (0.2 * np.sin(2 * math.pi * 440 * t24)).astype(np.float32), 24000, format="WAV")
+    out16 = _decode_to_16k_mono(buf.getvalue())
+    assert abs(out16.shape[0] - 16000) <= 16
+
+
 def main() -> None:
     tests = [
         test_tone_augment_exact_length_finiteness_and_modes,
@@ -1874,6 +1905,7 @@ def main() -> None:
         test_score_clip_der_decomposition_and_fa_penalty,
         test_blend_safetensors_models_sharded_and_single,
         test_v11_precision_parallel_and_mcar_v5,
+        test_v12_clean_row_and_ood_resampler,
     ]
     for fn in tests:
         fn()

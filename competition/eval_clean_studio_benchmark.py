@@ -219,6 +219,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--max-new-tokens", type=int, default=384)
+    parser.add_argument("--include-beam4", action="store_true", default=False)
     parser.add_argument("--out-json", type=Path, required=True)
     args = parser.parse_args()
 
@@ -247,15 +248,19 @@ def main() -> None:
         metas.append(meta)
 
     model = load_eval_model(args.model, args.base_model)
+    modes_to_run = list(DECODE_MODES)
+    if args.include_beam4:
+        modes_to_run.append(("beam4_rp1.00", {"do_sample": False, "num_beams": 4, "early_stopping": True, "repetition_penalty": 1.0}))
     modes_report: dict[str, dict] = {}
-    for mode_name, gen_kw in DECODE_MODES:
+    for mode_name, gen_kw in modes_to_run:
+        mode_bs = max(1, args.batch_size // 4) if gen_kw.get("num_beams", 1) > 1 else args.batch_size
         t_m = time.time()
         preds = _run_batched_inference(
             model,
             processor,
             prompts,
             audios,
-            batch_size=args.batch_size,
+            batch_size=mode_bs,
             max_new_tokens=args.max_new_tokens,
             eos_ids=eos_ids,
             gen_kwargs=gen_kw,

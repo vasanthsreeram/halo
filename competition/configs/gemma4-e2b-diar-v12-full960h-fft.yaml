@@ -1,0 +1,56 @@
+model_name_or_path: /tmp/gemma4-e2b-v12-init
+
+dataset:
+- /vol/data/v12_full960h_diverse/train_v12/*.parquet
+conversation_field: messages
+test_size: 0.005
+
+attn_implementation: sdpa
+use_liger_kernel: true
+packing: false
+max_length: 1536
+gradient_checkpointing: true
+
+# Stage-12 Full-Conformer + Projector + 2B LM Fine-Tune on ~110k diverse clean+overlap clips:
+# Unfreezes full 300M Conformer audio encoder + audio projector + LM to drive clean WER toward <1.6%
+# while preserving multi-speaker overlap diarization, Precision-3 onset discipline, and GSM8K retention.
+use_peft: false
+bf16: true
+freeze_layers_patterns:
+- "model.vision_tower.*"
+- "model.embed_vision.*"
+- "model.language_model.embed_tokens.weight"
+- "model.language_model.embed_tokens_per_layer.weight"
+
+per_device_train_batch_size: 16
+per_device_eval_batch_size: 16
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+
+optim: adamw_torch_fused
+tf32: true
+learning_rate: 4.5e-06
+lr_scheduler_type: cosine
+warmup_ratio: 0.04
+weight_decay: 0.01
+
+save_strategy: steps
+save_steps: 1000
+eval_strategy: steps
+eval_steps: 1000
+save_total_limit: 2
+save_only_model: true
+output_dir: /tmp/gemma4-e2b-diar-v12-full960h-fft
+
+logging_steps: 25
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 10
+dataloader_pin_memory: true
+dataloader_prefetch_factor: 4
+seed: 42
+
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+pad_token: <pad>
