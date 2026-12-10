@@ -16,12 +16,12 @@ White Circle Halo 1.3.0 supported text and vision multimodal SFT, but lacked nat
 
 ## Result
 
-Measured on `1× H100 80GB` inside stock `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` (unauthenticated, no `HF_TOKEN`) over `vasanth009/halo-gemma4-clean-eval` (300 unseen clips across 7 sources, `batch_size=16`, `max_new_tokens=384`, `repetition_penalty=1.08`, 3 seeds `42,43,44`):
+Measured in one single-container unauthenticated run on `1× H100 80GB` inside stock `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` (no `HF_TOKEN`, no `pip install`; base `461.5s`, champion `631.9s`) over `vasanth009/halo-gemma4-clean-eval` (300 unseen clips across 7 sources, `batch_size=16`, `max_new_tokens=384`, `repetition_penalty=1.08`, 3 seeds `42,43,44`):
 
-- **Headline cpWER (% ↓):** `99.25%` (Base) → **`53.56%`** (Champion, **−45.69 pts**; beats NVIDIA Nemotron 3.5 + Diar at `59.05%`)
-- **Overlap-inclusive DER (% ↓):** `78.21%` → **`37.34%`** (**−40.87 pts**; beats Pyannote Community-1 at `40.10%`)
-- **Exact speaker count (% ↑):** `4.44%` → **`49.00%`** (**+44.56 pts**, 11× improvement; Pyannote Community-1 `18.33%`)
-- **Per-bucket 3-seed cpWER (% ↓):** `ami_sdm_clean` `75.51 → 45.50`, `ami_sdm_overlap` `95.25 → 61.07`, `libri_2spk` `85.05 → 16.53`, `libri_3spk` `99.93 → 43.94`, `libri_4spk` `110.02 → 20.53`, `libri_5spk` `130.25 → 21.64`, `notsofar_sc` `97.94 → 64.42`
+- **Headline cpWER (% ↓):** `98.37%` (Base) → **`53.77%`** (Champion, **−44.60 pts**; beats NVIDIA Nemotron 3.5 + Diar at `59.05%`)
+- **Overlap-inclusive DER (% ↓):** `77.87%` → **`37.16%`** (**−40.71 pts**; beats Pyannote Community-1 at `40.10%` by `−2.94 pts`)
+- **Exact speaker count (% ↑):** `5.33%` → **`48.78%`** (**+43.45 pts**, 9.2× improvement; Pyannote Community-1 `18.33%`)
+- **Per-bucket 3-seed cpWER (% ↓):** `ami_sdm_clean` `76.34 → 46.02`, `ami_sdm_overlap` `92.65 → 61.22`, `libri_2spk` `83.29 → 16.62`, `libri_3spk` `97.67 → 41.87`, `libri_4spk` `109.78 → 22.30`, `libri_5spk` `129.05 → 20.55`, `notsofar_sc` `97.79 → 64.92`
 - **3-min streaming meetings (`vasanth009/halo-gemma4-long-eval`):** cpWER `96.43% → 83.34%`, DER `100.09% → 63.17%`
 - **General reasoning (`openai/gsm8k` test, n=50):** `24.0%` → **`60.0%`** (**+36.0 pts**)
 - **Additional verified highlights:** `2.80%` Clean 1-Spk WER (`99%` 1-spk), `66.15%` Hard Audio Lab (#1), `40.44%` DER / `52.0%` count on untouched YouTube `VoxConverse` (−9.78 pts vs Stage-10 `v10`), `36.39%` DER / `60.0%` count vs commercial `pyannoteAI Precision-3` (`33.27%` / `25.7%` on exact 35 clips), and exact `3/3` separation on 3-way parallel speech in `2.05s`.
@@ -38,7 +38,7 @@ python3 -u competition/eval_diarization_stt.py \
   --out-json /tmp/eval_champion_3seed.json
 ```
 
-Needs `1× H100` (80 GB) in stock `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`; completes 3 seeds in ~10 minutes with no tokens and no extra package installs. Full interactive writeup & Audio Lab: `https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization`.
+Needs `1× H100` (80 GB) in stock `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`; verified end-to-end unauthenticated in `10.5 min` (`631.9s` champion, `461.5s` base; `18.3 min` total for both sides) with zero tokens and zero extra package installs. Full interactive writeup & Audio Lab: `https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization`.
 
 ## What it builds on
 
