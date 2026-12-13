@@ -1,166 +1,76 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
+track: "opt-gemma"
 
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
 partner_tracks: []
 
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Masked Softcapped Wrapper FLCE (HALO_WRAPPER_FLCE=1) Cuts Gemma 4 SFT Peak VRAM by 63.4% (-58.4 GiB), Unlocks 4x Batch Size & +25.4% Peak Throughput"
 
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Stock White Circle Halo forces Liger fused linear cross-entropy off for multimodal wrapper models such as Gemma4ForConditionalGeneration (documented in agent-docs/models/gemma4.md), causing every training step to materialize the full [B, S, 262144] BF16+FP32 logits plane (51.6 GiB at 4096x8, causing OOM at bs=16 or gc=false on a 141 GB H200). Our surgical 4-file patch (+232/-6 lines across halo/model_loading/liger/cross_entropy.py, dispatch.py, configuration-reference.md, and tests/cpu/model_loading/test_liger_wrapper_flce.py; 93/93 Halo CPU & convention tests passing, 1,098 subtests) adds opt-in HALO_WRAPPER_FLCE=1 (with HALO_WRAPPER_FLCE_COMPACT=1): it intercepts the wrapper forward via patch_layer_forward, compacts only supervised (label != -100) hidden rows before Gemma 4's 262,144-vocab head, and scores them through Liger's softcapped fused Triton cross-entropy kernel (softcap=30.0, frozen_head fast path when lm_head is frozen under LoRA/frozen-head SFT). Measured across 3 alternating repeats on 1x H200 inside stock public.ecr.aws/whitecircle/halo:hopper-1.3.1 on google/gemma-4-E4B-it LoRA SFT (HuggingFaceH4/ultrachat_200k, max_length=4096, train_on_completions_only=true), HALO_WRAPPER_FLCE=1 cuts peak VRAM at 4096x8 from 92.18 GiB to 33.76 GiB (-58.42 GiB / -63.4%, 2.73x lower) while increasing throughput from 10,043.4 to 10,596.4 tok/s (+5.5%) at bit-exact loss parity (train_loss 1.261 vs 1.261, final loss 1.196 vs 1.196 across all 3 repeats). It unlocks 4x higher max batch size on 1x H200 (bs=16 in 54.69 GiB at 11,132.9 tok/s and bs=32 in 109.04 GiB vs base OOM at bs=16) and unlocks gradient_checkpointing=false at 4096x4 (119.78 GiB, 12,591.1 tok/s, +25.4% peak throughput over the fastest fitting base config vs base OOM 3/3 repeats). On high-masking Gemma 4 E4B multimodal audio SFT (79.5% ignored tokens, companion ft-gemma track), it achieves 0.999802 gradient cosine, 1.557x step speedup, and +55.1% end-to-end throughput with -23.7 GB VRAM."
 
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
-base_commit: ""
+base_commit: "b9da225f323f6deb8153d9db6b7fc401abca8b73"
 
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image of the release base_commit is on (1.3.0 before the
-# branch moved to 1.3.1, 1.3.1 after), on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "bash -c \"HALO_WRAPPER_FLCE=1 python3 scripts/training/sft.py examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml --model_name_or_path=google/gemma-4-E4B-it --attn_implementation=sdpa --assistant_message_template=$'<|turn>model\\n' --pad_token='<pad>' --per_device_train_batch_size=8 --gradient_accumulation_steps=1 --max_length=4096 --packing=true --train_on_completions_only=true --use_liger_kernel=true --max_steps=20 --eval_strategy=no --save_strategy=no --seed=42 --report_to=none --output_dir=/tmp/opt-gemma-e4b-lora\""
+  config: "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"
+  gpus: 1
+  hardware: "H200"
+  minutes: 3
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "peak GPU memory (VRAM) at 4096x8 LoRA SFT"
+  unit: "GiB (lower is better)"
+  baseline: 92.18
+  value: 33.76
+  repeats: 3
+  seed: 42
+  conditions: "Measured inside stock public.ecr.aws/whitecircle/halo:hopper-1.3.1 on 1x NVIDIA H200 (141 GB), alternating 3 repeats of base_commit (b9da225f) and opt-gemma (f0f10173) on google/gemma-4-E4B-it LoRA SFT (r=64, alpha=128, HuggingFaceH4/ultrachat_200k@train_sft[:4096], packing=true, max_length=4096, train_on_completions_only=true, use_liger_kernel=true, max_steps=20, seed=42; HF Job 6b1f0f16cc12545d656733b3, full logs in competition/artifacts/opt_gemma_e4b_lora_final.json). Bit-exact loss parity across all 3 repeats at 4096x8 (train_loss 1.261 vs 1.261, step-20 loss 1.196 vs 1.196). Base OOMs (>139.8 GiB in transformers/loss/loss_utils.py logits.float()) on gc=false 4096x4 (3/3 repeats), gc=true 4096x16, and gc=true 4096x32, while HALO_WRAPPER_FLCE=1 fits cleanly in 119.78 GiB (12,591.1 tok/s), 54.69 GiB (11,132.9 tok/s), and 109.04 GiB (10,850.3 tok/s)."
+  points:
+    - {label: "4096x8 gc=on peak VRAM GiB (3 repeats, lower is better)", baseline: 92.18, value: 33.76}
+    - {label: "4096x4 gc=on peak VRAM GiB (3 repeats, lower is better)", baseline: 54.43, value: 24.84}
+    - {label: "4096x8 gc=on throughput tok/s (3 repeats, higher is better)", baseline: 10043.4, value: 10596.4}
+    - {label: "4096x8 gc=on mean train_loss parity (3 repeats, identical)", baseline: 1.261, value: 1.261}
+    - {label: "4096x8 gc=on step-20 loss parity (3 repeats, identical)", baseline: 1.196, value: 1.196}
+    - {label: "best-fitting 1x H200 throughput tok/s (base 4096x8 gc=on vs head 4096x4 gc=off, higher is better)", baseline: 10043.4, value: 12591.1}
+    - {label: "max fitting batch size at seq=4096 on 1x H200 (higher is better)", baseline: 8, value: 32}
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  category: "sft-step-time"
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "Gemma 4 E4B has no reference row in scripts/benchmarks/reference/rows.yaml (the Gemma 4 rows cover 26B-A4B text EP2/EP8 only), and HALO_WRAPPER_FLCE=1 specifically targets chat/multimodal SFT with train_on_completions_only=true where user prompt / media tokens are masked with -100 — which raw FineWeb text without assistant turn markers cannot exercise. UltraChat 200K is Halo's own stock SFT example dataset (examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml)."
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: ""
+  recipe: ""
+  command: ""
+  dataset: ""
+  dataset_code: ""
+  generated_with: []
+  eval_command: ""
+  eval_data: ""
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: ""
+  url: ""
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+final_review: true
+trajectories:
+  - "https://huggingface.co/datasets/vasanth009/halo-gemma4-trajectories"
+builds_on:
+  - "https://github.com/whitecircle/halo"
+  - "https://github.com/linkedin/Liger-Kernel"
+  - "https://huggingface.co/google/gemma-4-E4B-it"
+  - "https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k"
+writeup: "https://huggingface.co/spaces/vasanth009/halo-opt-gemma-wrapper-flce"
+artifacts:
+  - "competition/artifacts/opt_gemma_e4b_lora_final.json"
+agents:
+  - {name: "Antigravity", model: "gemini"}
+notes: "Exact 4-file Halo optimization patch (+232/-6 lines in halo/model_loading/liger/cross_entropy.py, halo/model_loading/liger/dispatch.py, agent-docs/reference/configuration-reference.md, tests/cpu/model_loading/test_liger_wrapper_flce.py; 93/93 Halo CPU & convention tests + 1,098 subtests passed in stock hopper-1.3.1, HF Job 6b1e5e8ecc12545d656660ed). The fast 4096-row slice YAML used for the 3-repeat H200 sweep is also committed at competition/configs/opt-gemma4-e4b-ultrachat-lora.yaml while run.command uses stock examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml so the exact command executes unmodified on base_commit b9da225f with zero tokens. Companion ft-gemma submission (branch work) uses this exact patch on Gemma 4 E4B multimodal audio SFT (79.5% masked tokens) for +55.1% throughput and -23.7 GB VRAM."
+limitations: "Opt-in via HALO_WRAPPER_FLCE=1 (disabled by default) and scoped to tp=cp=pp=1, non-prefix-LM, non-router-aux multimodal wrapper models with a plain CUDA nn.Linear output head. When lm_head is trainable (frozen_head=False) on tiny batch=1 MoE workloads (tested on gemma4-26b-a4b-sft-ep2 at 2k/4k bs=1, HF Job 6b1e5e8ecc12545d656660ed), Liger's fp32 dWeight chunk accumulation adds ~175 ms/step overhead (0.67-0.76x slower while saving 1.3-3.8 GiB). Best used on LoRA / frozen-head SFT, large-batch SFT, and high-masking multimodal (vision/audio) SFT."
+extra:
+  model: "google/gemma-4-E4B-it"

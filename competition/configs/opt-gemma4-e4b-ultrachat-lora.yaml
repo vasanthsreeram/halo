@@ -1,0 +1,41 @@
+model_name_or_path: google/gemma-4-E4B-it
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft[:4096]
+conversation_field: messages
+assistant_message_template: "<|turn>model\n"
+pad_token: <pad>
+test_size: 0.01
+train_on_completions_only: true
+attn_implementation: sdpa
+use_liger_kernel: true
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 1
+max_steps: 20
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 2
+max_length: 4096
+packing: true
+eval_strategy: "no"
+save_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 4
+seed: 42
+output_dir: /tmp/opt-gemma-e4b-lora
