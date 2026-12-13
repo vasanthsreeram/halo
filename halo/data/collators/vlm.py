@@ -26,6 +26,7 @@ from halo.data.vlm_render import (
     run_vlm_processor,
     vlm_row_template_kwargs,
 )
+from halo.env import env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import warn_once
 from halo.models.attention.prefix_lm import has_prefix_lm_attention, prefix_lm_token_type_ids
@@ -118,7 +119,11 @@ class VLMDataCollator:
             [decode_wav_bytes(raw) if isinstance(raw, bytes) else raw for raw in (example.get("audios") or ())]
             for example in examples
         ]
-        batch = run_vlm_processor(self.processor, texts, row_images, row_audios=row_audios, padding=True)
+        pad_multiple = env_non_negative_int("HALO_VLM_PAD_MULTIPLE", 0)
+        proc_kwargs = {"padding": True}
+        if pad_multiple > 0:
+            proc_kwargs["pad_to_multiple_of"] = pad_multiple
+        batch = run_vlm_processor(self.processor, texts, row_images, row_audios=row_audios, **proc_kwargs)
         reject_over_length_vlm_batch(batch, self.max_length, subject)
         return batch
 

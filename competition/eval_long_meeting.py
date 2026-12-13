@@ -19,6 +19,7 @@ from competition.eval_diarization_stt import (
     parse_predicted_segments,
     score_clip,
 )
+from competition.monotonic_ts import load_model_prompt_override
 
 BASE_PROMPT = (
     "Transcribe and diarize this audio clip with overlapping speech. "
@@ -44,25 +45,38 @@ def transcribe_long_recording(
     win_sec: float = 20.0,
     stride_sec: float = 18.0,
     max_new_tokens: int = 384,
+    prompt_override: str | None = None,
 ) -> list[dict]:
     total_sec = wav.shape[0] / TARGET_SR
     all_segs: list[dict] = []
     prev_tail: list[str] = []
+    eos_ids: list[int] = []
+    if processor.tokenizer.eos_token_id is not None:
+        eos_ids.append(int(processor.tokenizer.eos_token_id))
+    turn_id = processor.tokenizer.convert_tokens_to_ids("<turn|>")
+    if isinstance(turn_id, int) and turn_id >= 0 and turn_id not in eos_ids:
+        eos_ids.append(turn_id)
     win_start = 0.0
     while win_start + 2.0 < total_sec:
         win_end = min(total_sec, win_start + win_sec)
         clip = wav[int(round(win_start * TARGET_SR)) : int(round(win_end * TARGET_SR))]
         clip_dur = clip.shape[0] / TARGET_SR
-        prompt = (
-            CARRYOVER_PROMPT_TMPL.format(prior_context="\n".join(prev_tail[-3:])) if prev_tail else BASE_PROMPT
-        )
+        if prompt_override:
+            prompt = prompt_override
+        else:
+            prompt = (
+                CARRYOVER_PROMPT_TMPL.format(prior_context="\n".join(prev_tail[-3:])) if prev_tail else BASE_PROMPT
+            )
         user_msg = [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt}]}]
         text_prompt = processor.apply_chat_template(user_msg, tokenize=False, add_generation_prompt=True)
         inputs = processor(text=[text_prompt], audio=[clip], return_tensors="pt", padding=True, add_special_tokens=False)
         inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
         in_len = inputs["input_ids"].shape[-1]
+        gen_kw: dict = {"max_new_tokens": max_new_tokens, "do_sample": False}
+        if eos_ids:
+            gen_kw["eos_token_id"] = eos_ids
         with torch.inference_mode():
-            gen = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            gen = model.generate(**inputs, **gen_kw)
         pred_text = processor.decode(gen[0, in_len:], skip_special_tokens=True)
         segs = parse_predicted_segments(pred_text, clip_dur)
         keep_after = 0.0 if win_start == 0.0 else (win_sec - stride_sec) * 0.5
@@ -86,6 +100,7 @@ def transcribe_long_recording(
 
 def evaluate_meetings(model_id: str, base_model: str, processor, ds, max_meetings: int) -> dict:
     t0 = time.time()
+    prompt_override = load_model_prompt_override(model_id)
     model = load_eval_model(model_id, base_model)
     agg = defaultdict(float)
     per_meeting = []
@@ -94,7 +109,7 @@ def evaluate_meetings(model_id: str, base_model: str, processor, ds, max_meeting
         row = ds[i]
         meta = json.loads(row["meta"])
         wav = decode_wav_bytes(row["audios"][0])
-        hyp = transcribe_long_recording(model, processor, wav)
+        hyp = transcribe_long_recording(model, processor, wav, prompt_override=prompt_override)
         sc = score_clip(meta["segments"], hyp, float(meta["duration_sec"]))
         for k, v in sc.items():
             agg[k] += v

@@ -21,6 +21,8 @@ from scipy.optimize import linear_sum_assignment
 from scipy.signal import resample_poly
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 
+from competition.monotonic_ts import is_monotonic_ts_text, load_model_prompt_override, parse_monotonic_ts
+
 TARGET_SR = 16000
 LINE_RE = re.compile(
     r"^\s*(?:\[\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*\]\s*)?"
@@ -83,6 +85,21 @@ def word_edit_distance(ref_words: list[str], hyp_words: list[str]) -> int:
 
 
 def parse_predicted_segments(raw_text: str, duration_sec: float) -> list[dict]:
+    if re.fullmatch(r"\s*\[?\s*no[_\s-]*speech\s*\]?\s*", raw_text or "", flags=re.IGNORECASE):
+        return []
+    if is_monotonic_ts_text(raw_text or ""):
+        m_segs = parse_monotonic_ts(raw_text, duration_sec)
+        if m_segs:
+            return [
+                {
+                    "start": float(s["start"]),
+                    "end": float(s["end"]),
+                    "speaker": str(s["speaker"]),
+                    "text": normalize_text(s["text"]),
+                }
+                for s in m_segs
+                if normalize_text(s["text"])
+            ]
     segs = []
     for line in (raw_text or "").splitlines():
         line = line.strip()
@@ -208,6 +225,7 @@ def evaluate_model_once(
     max_new_tokens: int,
     seed: int,
     repetition_penalty: float = 1.08,
+    prompt_override: str | None = None,
 ) -> dict:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -232,8 +250,11 @@ def evaluate_model_once(
         audios = []
         metas = []
         for row in rows:
-            msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
-            user_only = [m for m in msgs if m["role"] != "assistant"]
+            if prompt_override:
+                user_only = [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt_override}]}]
+            else:
+                msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
+                user_only = [m for m in msgs if m["role"] != "assistant"]
             prompts.append(processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True))
             audios.append(decode_wav_bytes(row["audios"][0]))
             metas.append(json.loads(row["meta"]))
@@ -310,12 +331,13 @@ def load_eval_model(model_id: str, base_model_id: str):
         torch.backends.cuda.enable_cudnn_sdp(False)
         torch.backends.cuda.enable_flash_sdp(False)
         torch.backends.cuda.enable_mem_efficient_sdp(True)
+    dev_map = "auto" if torch.cuda.is_available() else ({"": "mps"} if torch.backends.mps.is_available() else None)
     attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
     if _is_peft_adapter(model_id):
         base = AutoModelForMultimodalLM.from_pretrained(
             base_model_id,
             dtype=torch.bfloat16,
-            device_map="auto",
+            device_map=dev_map,
             attn_implementation=attn_impl,
         )
         model = PeftModel.from_pretrained(base, model_id).merge_and_unload()
@@ -323,7 +345,7 @@ def load_eval_model(model_id: str, base_model_id: str):
         model = AutoModelForMultimodalLM.from_pretrained(
             model_id,
             dtype=torch.bfloat16,
-            device_map="auto",
+            device_map=dev_map,
             attn_implementation=attn_impl,
         )
     model.eval()
@@ -332,6 +354,7 @@ def load_eval_model(model_id: str, base_model_id: str):
 
 def score_model_report(model_id: str, base_model_id: str, processor, ds, args, seeds: list[int]) -> dict:
     t0 = time.time()
+    prompt_override = load_model_prompt_override(model_id)
     model = load_eval_model(model_id, base_model_id)
     per_seed = [
         evaluate_model_once(
@@ -343,6 +366,7 @@ def score_model_report(model_id: str, base_model_id: str, processor, ds, args, s
             args.max_new_tokens,
             seed,
             repetition_penalty=args.repetition_penalty,
+            prompt_override=prompt_override,
         )
         for seed in seeds
     ]
@@ -392,7 +416,10 @@ def main():
 
     processor = AutoProcessor.from_pretrained(args.base_model)
     processor.tokenizer.padding_side = "left"
-    ds = load_dataset(args.eval_dataset, split=args.split)
+    if args.eval_dataset.endswith(".parquet") and Path(args.eval_dataset).is_file():
+        ds = load_dataset("parquet", data_files=args.eval_dataset, split="train")
+    else:
+        ds = load_dataset(args.eval_dataset, split=args.split)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
 
     primary = score_model_report(args.model, args.base_model, processor, ds, args, seeds)

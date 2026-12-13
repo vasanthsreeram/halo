@@ -204,7 +204,7 @@ def vlm_map_features() -> datasets.Features:
 
 
 # The columns a mapped VLM dataset carries into collation: the map's output plus a preprocessed artifact's.
-_VLM_SIGNATURE_COLUMNS = ("input_ids", "labels", "attention_mask", *vlm_map_features())
+_VLM_SIGNATURE_COLUMNS = ("input_ids", "labels", "attention_mask", "length", *vlm_map_features())
 
 
 def _filter_vlm_over_length(

@@ -10,7 +10,12 @@ from datasets import Dataset, DatasetDict
 
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import conversation_carries_audio, reject_image_content
-from halo.data.pipeline.vlm_rows import build_vlm_row_processor, normalize_vlm_conversation, vlm_map_features
+from halo.data.pipeline.vlm_rows import (
+    _VLM_SIGNATURE_COLUMNS,
+    build_vlm_row_processor,
+    normalize_vlm_conversation,
+    vlm_map_features,
+)
 from halo.data.vlm_detection import carried_audio_columns, dataset_image_evidence
 from halo.data.vlm_render import (
     AUDIO_TARGET_SAMPLE_RATE,
@@ -215,6 +220,17 @@ def test_audio_column_and_embedded_parts_route_and_collate(tmp_path):
         assert mask.any()
         assert torch.all(batch["labels"][mask] == LABEL_IGNORE_INDEX)
     assert (batch["labels"] == 16).any()
+
+
+def test_canonical_wav_fast_path_and_length_column_preserved():
+    t = np.linspace(0.0, 0.25, 4000, endpoint=False, dtype=np.float32)
+    wav_bytes = _make_wav_bytes(0.5 * np.sin(2.0 * np.pi * 440.0 * t), sample_rate=16000, channels=1)
+    assert len(wav_bytes) == 44 + 8000
+    fast = decode_wav_bytes(wav_bytes, target_sr=16000)
+    with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+        raw = np.frombuffer(handle.readframes(handle.getnframes()), dtype="<i2").astype(np.float32) / 32767.0
+    assert np.max(np.abs(fast - raw)) == 0.0
+    assert "length" in _VLM_SIGNATURE_COLUMNS
 
 
 if __name__ == "__main__":

@@ -242,7 +242,8 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_predicted_tokens: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
     supervised row's argmax (``-1`` when ignored), through Liger's fused linear cross-entropy: a loop over row chunks,
     each a head GEMM and a Triton cross-entropy kernel that writes the gradients in the forward, so no ``[N, V]`` logits
@@ -263,7 +264,7 @@ def fused_head_ce_sum(
         reduction="sum",
         softcap=transform.softcap,
         accum_dtype=torch.float32,
-        return_predicted_tokens=True,
+        return_predicted_tokens=return_predicted_tokens,
     )
     return result.loss, result.predicted_tokens
 
@@ -316,3 +317,106 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
         return chunked_token_sum(functools.partial(chunk_ce, frozen_head), hidden, targets, chunk_rows)
 
     return score
+
+
+def build_masked_fused_wrapper_forward(original_forward: Callable, *, compact: bool = True) -> Callable:
+    def wrapper_flce_forward(
+        self,
+        *args,
+        labels: torch.LongTensor | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        skip_logits: bool | None = None,
+        **kwargs,
+    ):
+        shift_labels = kwargs.pop("shift_labels", None)
+        return_token_accuracy = kwargs.pop("return_token_accuracy", False)
+        use_token_scaling = kwargs.pop("use_token_scaling", False)
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        has_labels = labels is not None or shift_labels is not None
+        should_skip = (self.training and has_labels) if skip_logits is None else bool(skip_logits and has_labels)
+        head = self.get_output_embeddings() if should_skip else None
+        head_ok = (
+            should_skip
+            and not use_token_scaling
+            and isinstance(head, nn.Linear)
+            and type(head).forward is nn.Linear.forward
+            and head.weight.is_cuda
+            and not any(getattr(m, "base_layer", None) is head for m in self.modules())
+        )
+        if not head_ok:
+            if shift_labels is not None:
+                kwargs["shift_labels"] = shift_labels
+            if num_items_in_batch is not None:
+                kwargs["num_items_in_batch"] = num_items_in_batch
+            return original_forward(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+        transform = resolve_head_transform_spec(type(self)).transform(self.config)
+        if transform.logit_scale is not None and head.bias is not None:
+            if shift_labels is not None:
+                kwargs["shift_labels"] = shift_labels
+            if num_items_in_batch is not None:
+                kwargs["num_items_in_batch"] = num_items_in_batch
+            return original_forward(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+        cache_name = resolve_cache_name(self.model.forward)
+        outputs = self.model(*args, **kwargs)
+        hidden = outputs.last_hidden_state
+        if shift_labels is None:
+            shift_hidden = hidden[:, :-1, :]
+            targets = labels[:, 1:]
+        else:
+            shift_hidden = hidden
+            targets = shift_labels
+        flat_h = shift_hidden.reshape(-1, shift_hidden.shape[-1])
+        flat_t = targets.reshape(-1)
+        if compact:
+            active = flat_t != LABEL_IGNORE_INDEX
+            flat_h = flat_h[active]
+            flat_t = flat_t[active]
+        if flat_t.numel() == 0:
+            loss = hidden.sum() * 0.0
+            if head.weight.requires_grad:
+                loss = loss + head.weight.sum() * 0.0
+            token_accuracy = hidden.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
+        else:
+            loss_sum, predicted = fused_head_ce_sum(
+                head,
+                transform,
+                flat_h.to(head.weight.dtype).contiguous(),
+                flat_t.contiguous(),
+                frozen_head=not head.weight.requires_grad,
+                return_predicted_tokens=bool(return_token_accuracy),
+            )
+            if num_items_in_batch is not None:
+                denom = (
+                    num_items_in_batch.to(loss_sum.device, dtype=torch.float32)
+                    if torch.is_tensor(num_items_in_batch)
+                    else float(num_items_in_batch)
+                )
+                loss = loss_sum / denom
+            else:
+                valid = (
+                    float(flat_t.numel())
+                    if compact
+                    else (flat_t != LABEL_IGNORE_INDEX).sum().clamp(min=1).to(torch.float32)
+                )
+                loss = loss_sum / valid
+            if return_token_accuracy and predicted is not None:
+                if compact:
+                    token_accuracy = (predicted == flat_t).float().mean()
+                else:
+                    mask = flat_t != LABEL_IGNORE_INDEX
+                    token_accuracy = ((predicted == flat_t) & mask).sum().float() / mask.sum().clamp(min=1).float()
+            else:
+                token_accuracy = None
+        return LigerMoeCausalLMOutputWithPast(
+            loss=loss,
+            aux_loss=None,
+            token_accuracy=token_accuracy,
+            logits=None,
+            cache=getattr(outputs, cache_name, None),
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
+        )
+
+    wrapper_flce_forward._halo_wrapper_flce = True
+    return wrapper_flce_forward

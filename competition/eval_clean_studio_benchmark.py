@@ -24,6 +24,7 @@ from competition.eval_diarization_stt import (
     score_clip,
     word_edit_distance,
 )
+from competition.monotonic_ts import load_model_prompt_override
 
 DECODE_MODES: list[tuple[str, dict]] = [
     ("greedy_rp1.12", {"do_sample": False, "repetition_penalty": 1.12}),
@@ -238,11 +239,15 @@ def main() -> None:
     prompts: list[str] = []
     audios = []
     metas: list[dict] = []
+    prompt_override = load_model_prompt_override(args.model)
     for idx in range(total):
         row = ds[idx]
         meta = json.loads(row["meta"])
-        msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
-        user_only = [m for m in msgs if m["role"] != "assistant"]
+        if prompt_override:
+            user_only = [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt_override}]}]
+        else:
+            msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
+            user_only = [m for m in msgs if m["role"] != "assistant"]
         prompts.append(processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True))
         audios.append(decode_wav_bytes(row["audios"][0]))
         metas.append(meta)

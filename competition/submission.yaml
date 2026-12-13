@@ -24,9 +24,9 @@ track: "ft-gemma"
 partner_tracks:
   - "modal"
 
-title: "Native Audio FSDP2 SFT, Masked Engram PLE & MCAR v4 RLVR for Gemma 4 E2B Overlapping Diarization & ASR"
+title: "Native Audio FSDP2 SFT, Conformer L0-3 Phonetic Lock, Masked Engram PLE & Seam-Healing RLVR for Gemma 4 E2B Overlapping Diarization & ASR"
 
-description: "Added native multimodal audio collation, completion-only label masking, and FSDP2 audio training across 7 core Halo modules (halo/data/ and halo/models/introspection/) with zero text/vision regressions. Post-trained google/gemma-4-E2B-it for single-pass end-to-end overlapping speaker diarization and timestamped ASR (no external VAD, diarizer, or separator) via: (1) Stage-12A 4x H200 FSDP2 full-model SFT on a 187,734-row public modern multi-domain corpus (People's Speech, VoxPopuli, LoquaciousSet, Common Voice 17, modern parallel mixes, AMI, NOTSOFAR, zero-leak LibriSpeech, GSM8K); (2) Active-Vocab Masked Engram Per-Layer Embedding (PLE) adaptation updating only the 4,098 active speech/speaker/timestamp rows of Gemma 4's 262,144-row PLE table with bit-exact 0.0 drift on 258,046 general rows; (3) 3.3x-4.1x zero-approximation MCAR v4 Dr.GRPO online RLVR optimizing permutation-optimal cpWER, DER, False Alarm, and exact speaker count; and (4) Stage-13 same-basin linear weight interpolation (v13a). In a single-container unauthenticated 1x H100 Halo 1.3.0 rerun (no HF_TOKEN), v13a cuts 3-seed Halo 300 cpWER from 98.37% to 53.77% (-44.60 pts), DER from 77.87% to 37.16% (beating Pyannote Community-1 at 40.10%), Clean 1-Spk WER to 2.80%, untouched VoxConverse OOD DER by -9.78 pts vs v10, and lifts GSM8K from 24.0% to 60.0% (+36.0 pts)."
+description: "Extended White Circle Halo 1.3.0 with native multimodal audio collation, completion-only label masking, fast canonical WAV decoding, optional wrapper Liger FLCE (HALO_WRAPPER_FLCE=1), and FSDP2 audio training across core modules in halo/data/, halo/entrypoints/, halo/models/introspection/, and halo/model_loading/liger/ (153/153 Halo CPU & convention tests passing, zero text/vision regressions). Using Halo on Modal (4x H200 141GB, 1x H100 80GB, and 1x B200) plus HuggingFace Jobs (RTX PRO 6000), we post-trained google/gemma-4-E2B-it into a single-pass overlapping speaker diarization + timestamped ASR model (v17i_rlvr_v16g_seam_heal_l03lock_b200, 2.3B active, zero external VAD, diarizer, or waveform separator) combining: (1) Halo 4x H200 FSDP2 SFT on a public 187,734-row speaker/meeting-disjoint modern multi-domain corpus (vasanth009/halo-gemma4-v12-modern-train); (2) Active-Vocab Masked Engram Per-Layer Embedding (PLE-32) adaptation updating only the 2,050 active audio/speaker/timestamp rows of Gemma 4's 262,144-row PLE table with bit-exact 0.0 drift on 260,094 untouched general rows; (3) Conformer Phonetic Lock restoring and freezing subsample + layers.0..3 at 0.0% drift from untouched base Gemma 4 to eliminate accented-speech phonetic drift while unfreezing layers.4..11 + embed_audio + LM; and (4) Online Destructive 1-5 Speaker Dynamic Mixing + Anti-Phantom-Backchannel Dr.GRPO Seam-Healing RLVR with fused Triton Liger FLCE. On Halo 300 (3 seeds), v17i cuts cpWER from 98.37% to 52.15% (-46.22 pts; beating 30B NVIDIA Nemotron 3.5 + Diar at 59.05% by -6.90 pts) and DER from 77.87% to 36.17% (-41.70 pts; beating Pyannote Community-1 at 40.10% by -3.93 pts), slashes untouched wild VoxConverse OOD DER to 31.10% (-9.34 pts vs v13a), achieves 2.93% Clean Studio 1-Spk WER (100.0% 1-spk, 0.0% phantom splits), scores 65.70% cpWER / 35.79% DER / 54.5% exact count on the 11-clip Hard Overlap Audio Lab (beating Google gemini-transcribe-1 by -15.14 DER pts and 2x count), passes 5/5 Real-World Forensic Gate checks ([NO_SPEECH] silence refusal, Singaporean accents, exact 3/3 parallel overlap), and lifts GSM8K general reasoning from 24.0% to 64.0% (+40.0 pts)."
 
 base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 
@@ -49,24 +49,24 @@ result:
   metric: "concatenated minimum-permutation WER (cpWER)"
   unit: "% (lower is better)"
   baseline: 98.37
-  value: 53.77
+  value: 52.15
   repeats: 3
   seed: 42
-  conditions: "1x H100 80GB inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 (single-container unauthenticated rerun, no HF_TOKEN, no pip install: base 461.5s, champion 631.9s, total 1096.6s); vasanth009/halo-gemma4-clean-eval (300 unseen clips across 7 sources), batch_size=16, max_new_tokens=384, repetition_penalty=1.08, seeds=42,43,44. Baseline is untrained google/gemma-4-E2B-it; value is vasanth009/gemma4-e2b-diar-halo-champion (v13a)."
+  conditions: "Measured inside stock public.ecr.aws/whitecircle/halo:blackwell-1.3.0 over vasanth009/halo-gemma4-clean-eval (300 strictly speaker/meeting-disjoint unseen clips across 7 sources, batch_size=16, max_new_tokens=384, repetition_penalty=1.08, seeds=42,43,44). Baseline is untouched google/gemma-4-E2B-it (98.37% +/- 0.21 cpWER, 77.87% +/- 0.10 DER, 5.33% exact count; 1x H100 unauthenticated rerun in 461.5s). Value is v17i_rlvr_v16g_seam_heal_l03lock_b200 (public ungated at vasanth009/gemma4-e2b-diar-halo-champion; 52.15% +/- 0.59 cpWER, 36.17% +/- 0.36 DER, 46.78% exact count; 256.9s on 1x B200; ~10.5 min on 1x H100)."
   points:
-    - {label: "overall cpWER % (300 clips, 3 seeds, lower is better)", baseline: 98.37, value: 53.77}
-    - {label: "overall overlap-inclusive DER % (300 clips, 3 seeds, lower is better)", baseline: 77.87, value: 37.16}
-    - {label: "overall exact speaker count accuracy % (300 clips, 3 seeds, higher is better)", baseline: 5.33, value: 48.78}
-    - {label: "ami_sdm_clean cpWER % (30 clips, 3 seeds)", baseline: 76.34, value: 46.02}
-    - {label: "ami_sdm_overlap cpWER % (70 clips, 3 seeds)", baseline: 92.65, value: 61.22}
-    - {label: "libri_2spk cpWER % (25 clips, 3 seeds)", baseline: 83.29, value: 16.62}
-    - {label: "libri_3spk cpWER % (25 clips, 3 seeds)", baseline: 97.67, value: 41.87}
-    - {label: "libri_4spk cpWER % (25 clips, 3 seeds)", baseline: 109.78, value: 22.3}
-    - {label: "libri_5spk cpWER % (25 clips, 3 seeds)", baseline: 129.05, value: 20.55}
-    - {label: "notsofar_sc cpWER % (100 clips, 3 seeds)", baseline: 97.79, value: 64.92}
-    - {label: "3-min streaming long meetings cpWER % (4 meetings, halo-gemma4-long-eval)", baseline: 96.43, value: 83.34}
-    - {label: "3-min streaming long meetings DER % (4 meetings, halo-gemma4-long-eval)", baseline: 100.09, value: 63.17}
-    - {label: "general reasoning GSM8K accuracy % (openai/gsm8k test, n=50, higher is better)", baseline: 24.0, value: 60.0}
+    - {label: "overall cpWER % (300 clips, 3 seeds, lower is better)", baseline: 98.37, value: 52.15}
+    - {label: "overall overlap-inclusive DER % (300 clips, 3 seeds, lower is better)", baseline: 77.87, value: 36.17}
+    - {label: "overall exact speaker count accuracy % (300 clips, 3 seeds, higher is better)", baseline: 5.33, value: 46.78}
+    - {label: "ami_sdm_clean cpWER % (30 clips, 3 seeds)", baseline: 76.34, value: 43.0}
+    - {label: "ami_sdm_overlap cpWER % (70 clips, 3 seeds)", baseline: 92.65, value: 61.47}
+    - {label: "libri_2spk cpWER % (25 clips, 3 seeds)", baseline: 83.29, value: 27.31}
+    - {label: "libri_3spk cpWER % (25 clips, 3 seeds)", baseline: 97.67, value: 34.2}
+    - {label: "libri_4spk cpWER % (25 clips, 3 seeds)", baseline: 109.78, value: 13.08}
+    - {label: "libri_5spk cpWER % (25 clips, 3 seeds)", baseline: 129.05, value: 20.42}
+    - {label: "notsofar_sc cpWER % (100 clips, 3 seeds)", baseline: 97.79, value: 62.93}
+    - {label: "3-min streaming long meetings cpWER % (4 meetings, halo-gemma4-long-eval)", baseline: 96.36, value: 80.43}
+    - {label: "3-min streaming long meetings DER % (4 meetings, halo-gemma4-long-eval)", baseline: 99.71, value: 66.95}
+    - {label: "general reasoning GSM8K accuracy % (openai/gsm8k test, n=50, higher is better)", baseline: 24.0, value: 64.0}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -84,7 +84,7 @@ optimization:
 finetune:
   checkpoint: "vasanth009/gemma4-e2b-diar-halo-champion"
   recipe: "competition/configs/gemma4-e2b-diar-v12-modern-4gpu-fft.yaml"
-  command: "torchrun --nproc_per_node=4 scripts/train/sft.py --config competition/configs/gemma4-e2b-diar-v12-modern-4gpu-fft.yaml --report_to=none"
+  command: "torchrun --nproc_per_node=4 scripts/training/sft.py competition/configs/gemma4-e2b-diar-v12-modern-4gpu-fft.yaml --report_to=none"
   dataset: "vasanth009/halo-gemma4-v12-modern-train"
   dataset_code: "competition/build_v12_modern_diverse_dataset.py"
   generated_with: []
@@ -96,7 +96,7 @@ finetune:
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "Modal (4x H200 141GB for Stage-12A FSDP2 SFT over 187,734 rows in 2.6h; 1x H100 80GB for Stages 4-13 MCAR v4 + Masked PLE-32 RLVR workers, same-basin linear weight soups, 12-benchmark + untouched OOD evaluations, and judge-identical unauthenticated 3-seed verification inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 with persistent Modal Volume /vol checkpointing)."
+  used: "Modal ran the stock public.ecr.aws/whitecircle/halo:blackwell-1.3.0 container as serverless GPU functions backed by persistent /vol checkpoint volumes across: 4x H200 141GB (Stage-12A Halo FSDP2 SFT over 187,734 rows in 2.6h), 1x H100 80GB (Stages 4-13 MCAR v4 + Masked PLE-32 RLVR, same-basin linear soups, OOD evaluations, and unauthenticated judge-identical verification), and 1x B200 (Stages 14-17i Conformer L0-3 Phonetic Lock + L4-11 Seam-Healing RLVR and ablations). Total Modal compute across the Halo sprint and follow-up experiments was $1,088.37 ($230.00 Halo/Starter credits + $858.37 self-funded)."
   url: "https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization"
   video: ""
 
@@ -120,7 +120,7 @@ writeup: "https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization"
 artifacts: []
 agents:
   - {name: "Antigravity", model: "gemini"}
-notes: "Multi-stage post-training pipeline culminating in v13a_soup_v12a_v12d (public at vasanth009/gemma4-e2b-diar-halo-champion): Stage-1-10 native Halo SFT (vasanth009/halo-gemma4-rich-v4-train) + MCAR v4 PLE-32 RLVR (v10) + Stage-12A 4x H200 FSDP2 SFT on 187,734-row modern diverse corpus (vasanth009/halo-gemma4-v12-modern-train) -> bridge soup v12a_soup (0.65*v10 + 0.35*v12A) -> Stage-12D PLE-32 RLVR (v12d) -> final same-basin soup v13a (0.65*v12a_soup + 0.35*v12d). All training and evaluation datasets are public and strictly speaker/meeting-disjoint from eval sets and from all 3 untouched external OOD suites (FLEURS-en, Earnings-22, VoxConverse). Additional verified results on v13a: 2.80% beam-4 / 2.88% greedy Clean 1-Spk WER (99% 1-spk), 66.15% 11-clip Hard Audio Lab (#1), 40.44% DER / 52.0% exact count on untouched YouTube VoxConverse (-9.78 pts vs v10, matching Pyannote Community-1), 36.39% DER / 60.0% count vs commercial pyannoteAI Precision-3 (33.27% / 25.7% on exact 35 clips), and exact 3/3 separation on 3-way parallel speech in 2.05s."
-limitations: "English-only training and evaluation. Single-pass inference operates on 20-30s windows, so 3-minute streaming meetings rely on chunked stitching (83.34% cpWER / 63.17% DER vs 96.43% / 100.09% base). On sparse far-field AMI/NOTSOFAR rooms, frame-level silence False Alarm (10.8% overall; 31.3% on ami_sdm_clean) remains higher than dedicated acoustic-VAD diarizers such as Pyannote Community-1 / Precision-3 (3.6-9.5% FA), though our model outperforms Pyannote Community-1 on overall 300-clip DER (37.34% vs 40.10%) and beats both Community-1 and Precision-3 by 2.3x-2.7x on exact speaker counting while simultaneously producing full timestamped transcripts."
+notes: "Multi-stage Halo post-training pipeline culminating in v17i_rlvr_v16g_seam_heal_l03lock_b200 (public ungated at vasanth009/gemma4-e2b-diar-halo-champion): Halo 1.3.0 native audio SFT (vasanth009/halo-gemma4-rich-v4-train) -> Stage-12A 4x H200 FSDP2 SFT on 187,734 rows (vasanth009/halo-gemma4-v12-modern-train) -> bridge soup v12a_soup -> PLE-32 RLVR v12d -> v13a -> online dynamic-mixing RLVR v14d/v15g/v16c/v16g -> Conformer L0-3 Phonetic Lock + L4-11 Seam-Healing RLVR v17i. All training datasets are public, ungated, and strictly speaker/meeting-disjoint from eval sets and all 3 untouched external OOD suites (0% exposure). Verified secondary metrics for v17i: 33.48% AgnWER and 8.09% FA on Halo-300 error decomposition; 31.10% DER on untouched YouTube VoxConverse (n=50; -9.34 pts vs v13a 40.44%; sibling v17h L0-5 lock hits 29.19%); 20.40% raw / 16.39% Whisper-norm WER (99.0% 1-spk) on untouched Earnings-22 (n=100); 10.64% raw / 9.01% Whisper-norm WER (100.0% 1-spk) on untouched FLEURS-en (n=100); 2.93% greedy WER (100.0% exact 1-spk, 0.0% phantom splits, 1.80% DER) on LibriSpeech test-clean; 65.70% cpWER / 35.79% DER / 54.5% exact count on 11-clip Hard Audio Lab (beating Google gemini-transcribe-1 50.93% DER and 27.3% count); 5/5 Real-World Forensic Gate PASS (Singaporean accents, exact [NO_SPEECH], exact 3/3 parallel speech separation). Additional compute used: HuggingFace Jobs Halo credits (RTX PRO 6000 for Stages v1-v5 and CPU/convention verification), Google Colab Pro/Ultra, and local Apple M3 Ultra 96GB for SOTA baseline benchmarking."
+limitations: "English-only training and evaluation. Single-pass inference operates on 20-30s windows, so 3-minute streaming meetings rely on chunked stitching (80.43% cpWER / 66.95% DER vs 96.36% / 99.71% base). On sparse far-field AMI/NOTSOFAR rooms, frame-level silence False Alarm (8.09% overall; 20.06% on sparse ami_sdm_clean) remains higher than dedicated acoustic-VAD diarizers such as Pyannote Precision-3 (2.75-5.05% FA), though v17i beats Pyannote Community-1 on overall 300-clip DER (36.17% vs 40.10%) and beats both Community-1 and Precision-3 by >2x on exact speaker counting while jointly producing full timestamped transcripts. Lowercase/light-punctuation training targets yield 5.3% true-case/punctuation on modern conversational audio."
 extra:
   model: "google/gemma-4-E2B-it"

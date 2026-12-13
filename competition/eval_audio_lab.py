@@ -15,6 +15,7 @@ from competition.eval_diarization_stt import (
     parse_predicted_segments,
     score_clip,
 )
+from competition.monotonic_ts import load_model_prompt_override
 
 PROMPT_STR = (
     "Transcribe all speakers in this audio with start/end timestamps in seconds "
@@ -53,6 +54,7 @@ def main():
 
     mdl = load_eval_model(args.model, args.base_model)
     prompts, audios, entries = [], [], []
+    eff_prompt = load_model_prompt_override(args.model) or PROMPT_STR
     for entry in manifest:
         wf = args.lab_dir / entry["wav_file"]
         if not wf.exists():
@@ -60,7 +62,7 @@ def main():
         audios.append(decode_wav_bytes(wf.read_bytes()))
         prompts.append(
             proc.apply_chat_template(
-                [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": PROMPT_STR}]}],
+                [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": eff_prompt}]}],
                 tokenize=False,
                 add_generation_prompt=True,
             )

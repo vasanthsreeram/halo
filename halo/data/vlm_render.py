@@ -6,6 +6,7 @@ import dataclasses
 import io
 import json
 import math
+import struct
 import wave
 from typing import Any, NamedTuple, get_type_hints
 
@@ -326,6 +327,18 @@ def _encode_pcm16_wav_bytes(waveform: np.ndarray, sample_rate: int = AUDIO_TARGE
 
 def decode_wav_bytes(wav_bytes: bytes, target_sr: int = AUDIO_TARGET_SAMPLE_RATE) -> np.ndarray:
     """Decode WAV bytes to a 1D float32 mono waveform at ``target_sr`` using stdlib ``wave`` and ``scipy``."""
+    if (
+        len(wav_bytes) > 44
+        and wav_bytes[:4] == b"RIFF"
+        and wav_bytes[8:20] == b"WAVEfmt \x10\x00\x00\x00"
+        and wav_bytes[36:40] == b"data"
+    ):
+        fmt, channels, sample_rate, _br, _ba, bits = struct.unpack_from("<HHIIHH", wav_bytes, 20)
+        if fmt == 1 and channels == 1 and bits == 16 and sample_rate == target_sr:
+            data_bytes = struct.unpack_from("<I", wav_bytes, 40)[0]
+            count = min(data_bytes // 2, (len(wav_bytes) - 44) // 2)
+            if count > 0:
+                return np.frombuffer(wav_bytes, dtype="<i2", count=count, offset=44).astype(np.float32) / 32767.0
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
             channels = handle.getnchannels()

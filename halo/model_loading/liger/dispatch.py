@@ -10,16 +10,18 @@ from collections.abc import Callable
 
 import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
+from halo.env import env_flag
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
-from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
+from halo.model_loading.liger.cross_entropy import build_masked_fused_wrapper_forward, patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
-from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
-from halo.models.introspection.model_classes import is_remote_code_class
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import get_config_field, set_config_field_run_scoped, text_config
+from halo.models.introspection.model_classes import is_remote_code_class, mapped_model_class
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import wraps_experts
 from halo.runtime.ranks import is_global_main_process
@@ -32,6 +34,7 @@ LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
 # Under CP, whether the run resolves ``fused_linear_cross_entropy`` on for the family: the Ulysses wrapper, which
 # scores the loss outside the model's forward, then runs the fused kernel over its chunk itself.
 LIGER_CP_FUSED_LOSS_ATTR = "_halo_liger_cp_fused_loss"
+LIGER_WRAPPER_FLCE_ATTR = "_halo_liger_wrapper_flce"
 
 # Flags whose applier-declared ``False`` default states that Liger's kernel cannot serve the family
 # (a partial, mrope or YARN rotary; GptOss's clamped experts), honored over the shared default-on.
@@ -235,6 +238,8 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     """The config HF Trainer re-applies Liger with at ``train()``: ``applied`` with toolkit-owned roles off. HF runs
     the upstream applier for ``model_type``, its defaults filling omitted flags, whose instance patch would bind over
     the family's."""
+    if getattr(model_config, LIGER_WRAPPER_FLCE_ATTR, False):
+        applied = {**applied, "fused_linear_cross_entropy": False, "cross_entropy": False}
     toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
     if toolkit is None:
         return applied
@@ -454,6 +459,29 @@ def apply_liger_kernel(
     requested = frozenset(key for key, value in (liger_kernel_config or {}).items() if value)
     _warn_remote_only_spec_on_native_config(model_type, fallback_type, model_config)
     applied_config = _run_resolved_applier(model_type, user_overrides, fallback_type, requested)
+    if (
+        applied_config is not None
+        and env_flag("HALO_WRAPPER_FLCE", default=False)
+        and tp_size == 1
+        and cp_size == 1
+        and pp_size == 1
+        and not has_prefix_lm_attention(model_config)
+        and not get_config_field(model_config, "output_router_logits", False)
+        and fallback_type is not None
+    ):
+        wrapper_cls = mapped_model_class(model_config, AutoModelForImageTextToText, AutoModelForCausalLM)
+        if wrapper_cls is not None and not getattr(wrapper_cls.forward, "_halo_wrapper_flce", False):
+            compact = env_flag("HALO_WRAPPER_FLCE_COMPACT", default=True)
+            patch_layer_forward(wrapper_cls, build_masked_fused_wrapper_forward(wrapper_cls.forward, compact=compact))
+            applied_config = {**applied_config, "fused_linear_cross_entropy": True, "cross_entropy": False}
+            set_config_field_run_scoped(model_config, LIGER_WRAPPER_FLCE_ATTR, True)
+            if is_global_main_process():
+                logger.info(
+                    f"Applied masked softcapped wrapper FLCE on {wrapper_cls.__name__} (compact={compact})"
+                )
+        elif wrapper_cls is not None and getattr(wrapper_cls.forward, "_halo_wrapper_flce", False):
+            applied_config = {**applied_config, "fused_linear_cross_entropy": True, "cross_entropy": False}
+            set_config_field_run_scoped(model_config, LIGER_WRAPPER_FLCE_ATTR, True)
     set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, applied_config)
     return applied_config
 

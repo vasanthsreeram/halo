@@ -25,6 +25,7 @@ from competition.eval_diarization_stt import (
     score_clip,
     word_edit_distance,
 )
+from competition.monotonic_ts import load_model_prompt_override
 from competition.tone_augment import augment_clip_intra_speaker_turns
 
 DECODE_MODES: list[tuple[str, dict]] = [
@@ -202,6 +203,8 @@ def main():
     else:
         ds = load_dataset(args.eval_dataset, split=args.split)
 
+    prompt_override = load_model_prompt_override(args.model)
+
     total = len(ds) if args.max_samples <= 0 else min(args.max_samples, len(ds))
     prompts: list[str] = []
     orig_audios = []
@@ -210,8 +213,11 @@ def main():
     for idx in range(total):
         row = ds[idx]
         meta = json.loads(row["meta"])
-        msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
-        user_only = [m for m in msgs if m["role"] != "assistant"]
+        if prompt_override:
+            user_only = [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt_override}]}]
+        else:
+            msgs = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
+            user_only = [m for m in msgs if m["role"] != "assistant"]
         prompts.append(processor.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True))
         orig_wav = decode_wav_bytes(row["audios"][0])
         clip_rng = random.Random(args.seed * 10007 + idx)

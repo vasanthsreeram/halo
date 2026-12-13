@@ -38,6 +38,7 @@ from competition.eval_diarization_stt import (
     score_clip,
     word_edit_distance,
 )
+from competition.monotonic_ts import load_model_prompt_override
 
 
 def _decode_to_16k_mono(raw_bytes: bytes) -> np.ndarray:
@@ -60,7 +61,7 @@ def _load_model_and_processor(model_path: str, base_model: str):
         )
         mdl = PeftModel.from_pretrained(base, model_path).merge_and_unload()
     else:
-        proc = AutoProcessor.from_pretrained(model_path)
+        proc = AutoProcessor.from_pretrained(base_model)
         mdl = AutoModelForMultimodalLM.from_pretrained(
             model_path,
             dtype=torch.bfloat16,
@@ -72,8 +73,9 @@ def _load_model_and_processor(model_path: str, base_model: str):
     tid = proc.tokenizer.convert_tokens_to_ids("<turn|>")
     if isinstance(tid, int) and tid >= 0 and tid not in eos_ids:
         eos_ids.append(tid)
+    prompt_txt = load_model_prompt_override(model_path) or BASE_PROMPT
     prompt_str = proc.apply_chat_template(
-        [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": BASE_PROMPT}]}],
+        [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt_txt}]}],
         tokenize=False,
         add_generation_prompt=True,
     )
@@ -93,7 +95,7 @@ def _generate_batch(
     repetition_penalty: float,
 ) -> list[str]:
     prompts = [prompt_str] * len(wavs)
-    inp = proc(text=prompts, audio=wavs, return_tensors="pt", padding=True, add_special_tokens=False)
+    inp = proc(text=prompts, audio=wavs, return_tensors="pt", padding=True, truncation=False, add_special_tokens=False)
     inp = {k: v.to(device) if hasattr(v, "to") else v for k, v in inp.items()}
     ilen = int(inp["input_ids"].shape[1])
     gen_kw: dict = {
@@ -110,6 +112,20 @@ def _generate_batch(
     return [proc.decode(out[i, ilen:], skip_special_tokens=True).strip() for i in range(len(wavs))]
 
 
+def _get_whisper_english_normalizer():
+    try:
+        from whisper_normalizer.english import EnglishTextNormalizer  # noqa: PLC0415
+
+        return EnglishTextNormalizer()
+    except Exception:
+        try:
+            from transformers.models.whisper.english_normalizer import EnglishTextNormalizer  # noqa: PLC0415
+
+            return EnglishTextNormalizer({})
+        except Exception:
+            return None
+
+
 def _eval_single_speaker_corpus(
     clips: list[tuple[np.ndarray, str]],
     *,
@@ -123,10 +139,14 @@ def _eval_single_speaker_corpus(
     num_beams: int,
     repetition_penalty: float,
 ) -> dict:
+    whisper_norm = _get_whisper_english_normalizer()
     total_edits = 0
     total_ref_words = 0
+    wn_edits = 0
+    wn_ref_words = 0
     exact_1spk = 0
     exact_0err = 0
+    wn_exact_0err = 0
     previews: list[dict] = []
 
     for start in range(0, len(clips), batch_size):
@@ -157,11 +177,19 @@ def _eval_single_speaker_corpus(
             total_ref_words += len(ref_w)
             if ed == 0:
                 exact_0err += 1
+            if whisper_norm is not None:
+                wn_r = whisper_norm(ref_txt).split()
+                wn_h = whisper_norm(hyp_txt).split()
+                w_ed = word_edit_distance(wn_r, wn_h)
+                wn_edits += w_ed
+                wn_ref_words += len(wn_r)
+                if w_ed == 0:
+                    wn_exact_0err += 1
             if len(previews) < 5:
                 previews.append({"ref": " ".join(ref_w), "hyp": " ".join(hyp_w), "edits": ed, "n_spks": len(hyp_spks)})
 
     n = max(1, len(clips))
-    return {
+    out = {
         "n": len(clips),
         "total_ref_words": total_ref_words,
         "wer_pct": round(100.0 * total_edits / max(1, total_ref_words), 2),
@@ -169,6 +197,10 @@ def _eval_single_speaker_corpus(
         "zero_err_clips_pct": round(100.0 * exact_0err / n, 1),
         "previews": previews,
     }
+    if whisper_norm is not None and wn_ref_words > 0:
+        out["whisper_norm_wer_pct"] = round(100.0 * wn_edits / wn_ref_words, 2)
+        out["whisper_norm_zero_err_pct"] = round(100.0 * wn_exact_0err / n, 1)
+    return out
 
 
 def load_fleurs_en_test(max_clips: int, seed: int) -> list[tuple[np.ndarray, str]]:

@@ -45,15 +45,16 @@ def load_model(model_id: str, base_model: str):
         torch.backends.cuda.enable_cudnn_sdp(False)
         torch.backends.cuda.enable_flash_sdp(False)
         torch.backends.cuda.enable_mem_efficient_sdp(True)
+    dev_map = "auto" if torch.cuda.is_available() else ({"": "mps"} if torch.backends.mps.is_available() else None)
     attn_impl = {"": "sdpa", "text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
     if _is_peft_adapter(model_id):
         base = AutoModelForMultimodalLM.from_pretrained(
-            base_model, dtype=torch.bfloat16, device_map="auto", attn_implementation=attn_impl
+            base_model, dtype=torch.bfloat16, device_map=dev_map, attn_implementation=attn_impl
         )
         model = PeftModel.from_pretrained(base, model_id).merge_and_unload()
     else:
         model = AutoModelForMultimodalLM.from_pretrained(
-            model_id, dtype=torch.bfloat16, device_map="auto", attn_implementation=attn_impl
+            model_id, dtype=torch.bfloat16, device_map=dev_map, attn_implementation=attn_impl
         )
     model.eval()
     return model

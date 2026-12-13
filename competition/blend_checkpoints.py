@@ -9,12 +9,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
 
 import torch
+from huggingface_hub import snapshot_download
 from safetensors.torch import load_file, save_file
+
+
+def _resolve_model_dir(model_ref: Path | str) -> Path:
+    p = Path(model_ref)
+    if p.is_dir():
+        return p
+    return Path(snapshot_download(repo_id=str(model_ref)))
 
 
 def _find_safetensor_shards(model_dir: Path) -> list[Path]:
@@ -42,11 +51,17 @@ def blend_safetensors_models(
     model_b_dir: Path | str,
     alpha: float,
     out_dir: Path | str,
+    include_pattern: str = "",
 ) -> dict:
-    """Compute `(1 - alpha) * model_a + alpha * model_b` across all tensors and write `out_dir`."""
-    dir_a = Path(model_a_dir)
-    dir_b = Path(model_b_dir)
+    """Compute `(1 - alpha) * model_a + alpha * model_b` across tensors and write `out_dir`.
+
+    When ``include_pattern`` is a non-empty regex, ONLY tensors matching that regex are blended
+    toward ``model_b``; all other tensors remain 100% identical to ``model_a``.
+    """
+    dir_a = _resolve_model_dir(model_a_dir)
+    dir_b = _resolve_model_dir(model_b_dir)
     dst = Path(out_dir)
+    inc_re = re.compile(include_pattern) if include_pattern else None
     if not (0.0 <= float(alpha) <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
     a_w = 1.0 - float(alpha)
@@ -59,7 +74,7 @@ def blend_safetensors_models(
         shutil.rmtree(dst)
     dst.mkdir(parents=True, exist_ok=True)
 
-    # Copy all non-weight files (config, tokenizer, processor, index, etc.) from dir_b.
+    # Copy all non-weight files (config, tokenizer, processor, index, etc.) from dir_b (matches shards_b layout).
     for item in dir_b.iterdir():
         if item.is_file() and not item.name.endswith(".safetensors"):
             shutil.copy2(item, dst / item.name)
@@ -83,6 +98,7 @@ def blend_safetensors_models(
 
     n_tensors = 0
     n_float = 0
+    n_blended = 0
     max_delta = 0.0
 
     for sb_path in shards_b:
@@ -94,15 +110,20 @@ def blend_safetensors_models(
             ta = ta_direct[key] if ta_direct is not None else _get_tensor_a(key, sb_path.name)
             if ta.shape != tb.shape:
                 raise ValueError(f"Shape mismatch on {key}: {ta.shape} vs {tb.shape}")
-            if tb.is_floating_point():
+            do_blend = tb.is_floating_point() and (inc_re is None or bool(inc_re.search(key)))
+            if do_blend:
                 blended = (ta.float().mul(a_w).add(tb.float(), alpha=b_w)).to(dtype=tb.dtype)
                 delta = float((tb.float() - ta.float()).abs().max().item())
                 if delta > max_delta:
                     max_delta = delta
                 out_tensors[key] = blended
                 n_float += 1
+                n_blended += 1
+            elif tb.is_floating_point():
+                out_tensors[key] = ta.clone()
+                n_float += 1
             else:
-                out_tensors[key] = tb.clone()
+                out_tensors[key] = ta.clone() if inc_re is not None else tb.clone()
             n_tensors += 1
         del tb_dict, ta_direct
         save_file(out_tensors, str(dst / sb_path.name), metadata={"format": "pt"})
@@ -117,22 +138,27 @@ def blend_safetensors_models(
         "model_a": str(dir_a),
         "model_b": str(dir_b),
         "alpha": float(alpha),
+        "include_pattern": include_pattern,
         "out_dir": str(dst),
         "n_tensors": n_tensors,
         "n_float_tensors": n_float,
+        "n_blended_tensors": n_blended,
         "max_param_abs_delta": round(max_delta, 6),
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Linearly blend two same-basin safetensors checkpoints.")
-    parser.add_argument("--model-a", type=Path, required=True)
-    parser.add_argument("--model-b", type=Path, required=True)
+    parser.add_argument("--model-a", type=str, required=True)
+    parser.add_argument("--model-b", type=str, required=True)
     parser.add_argument("--alpha", type=float, required=True, help="Weight on --model-b (0.0=A, 1.0=B)")
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--include-pattern", type=str, default="", help="Optional regex: blend ONLY matching tensor keys.")
     args = parser.parse_args()
 
-    info = blend_safetensors_models(args.model_a, args.model_b, args.alpha, args.out_dir)
+    info = blend_safetensors_models(
+        args.model_a, args.model_b, args.alpha, args.out_dir, include_pattern=args.include_pattern
+    )
     sys.stdout.write("BLEND_CHECKPOINTS_OK " + json.dumps(info) + "\n")
     sys.stdout.flush()
 
