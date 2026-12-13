@@ -1,0 +1,60 @@
+model_name_or_path: google/gemma-4-E4B-it
+
+dataset:
+- vasanth009/halo-gemma4-e4b-v24-mega-train@train
+conversation_field: messages
+test_size: 0.01
+
+attn_implementation: sdpa
+use_liger_kernel: true
+packing: false
+max_length: 2048
+gradient_checkpointing: true
+
+use_peft: false
+bf16: true
+bf16_optimizer: true
+fsdp_reshard_after_forward: false
+freeze_layers_patterns:
+- "model.vision_tower.*"
+- "model.embed_vision.*"
+- "model.language_model.embed_tokens_per_layer.*"
+- "model.audio_tower.subsample_conv_projection.*"
+- "model.audio_tower.layers.0.*"
+- "model.audio_tower.layers.1.*"
+
+per_device_train_batch_size: 16
+per_device_eval_batch_size: 16
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+
+optim: adamw_torch
+tf32: true
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 70
+weight_decay: 0.01
+
+save_strategy: steps
+save_steps: 1080
+eval_strategy: steps
+eval_steps: 540
+save_total_limit: 2
+save_only_model: true
+output_dir: /tmp/gemma4-e4b-diar-v24-mega-4gpu
+
+logging_steps: 25
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+train_sampling_strategy: group_by_length
+length_column_name: length
+dataloader_num_workers: 8
+dataloader_pin_memory: true
+dataloader_persistent_workers: true
+dataloader_prefetch_factor: 4
+seed: 42
+
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+pad_token: <pad>

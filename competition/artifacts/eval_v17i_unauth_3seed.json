@@ -1,0 +1,318 @@
+{
+  "model": "vasanth009/gemma4-e2b-diar-halo-champion",
+  "eval_dataset": "vasanth009/halo-gemma4-clean-eval",
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "elapsed_sec": 555.2,
+  "mean_overall": {
+    "cp_wer_pct": 51.92,
+    "cp_wer_std": 0.8,
+    "word_acc_pct": 48.08,
+    "tcp_wer_pct": 52.25,
+    "der_pct": 36.97,
+    "der_std": 0.4,
+    "count_acc_pct": 46.89
+  },
+  "per_seed": [
+    {
+      "seed": 42,
+      "overall": {
+        "n": 300,
+        "cp_wer_pct": 51.42,
+        "word_acc_pct": 48.58,
+        "tcp_wer_pct": 51.8,
+        "der_pct": 37.04,
+        "count_acc_pct": 46.0,
+        "count_mae": 0.71
+      },
+      "by_source": {
+        "ami_sdm_clean": {
+          "n": 30,
+          "cp_wer_pct": 47.58,
+          "word_acc_pct": 52.42,
+          "tcp_wer_pct": 48.21,
+          "der_pct": 50.6,
+          "count_acc_pct": 30.0,
+          "count_mae": 0.833
+        },
+        "ami_sdm_overlap": {
+          "n": 70,
+          "cp_wer_pct": 56.91,
+          "word_acc_pct": 43.09,
+          "tcp_wer_pct": 57.29,
+          "der_pct": 47.35,
+          "count_acc_pct": 41.43,
+          "count_mae": 0.7
+        },
+        "libri_2spk": {
+          "n": 25,
+          "cp_wer_pct": 29.21,
+          "word_acc_pct": 70.79,
+          "tcp_wer_pct": 29.21,
+          "der_pct": 16.41,
+          "count_acc_pct": 76.0,
+          "count_mae": 0.24
+        },
+        "libri_3spk": {
+          "n": 25,
+          "cp_wer_pct": 34.75,
+          "word_acc_pct": 65.25,
+          "tcp_wer_pct": 34.75,
+          "der_pct": 22.39,
+          "count_acc_pct": 44.0,
+          "count_mae": 0.56
+        },
+        "libri_4spk": {
+          "n": 25,
+          "cp_wer_pct": 12.53,
+          "word_acc_pct": 87.47,
+          "tcp_wer_pct": 12.53,
+          "der_pct": 12.73,
+          "count_acc_pct": 88.0,
+          "count_mae": 0.12
+        },
+        "libri_5spk": {
+          "n": 25,
+          "cp_wer_pct": 22.0,
+          "word_acc_pct": 78.0,
+          "tcp_wer_pct": 22.0,
+          "der_pct": 14.61,
+          "count_acc_pct": 80.0,
+          "count_mae": 0.24
+        },
+        "notsofar_sc": {
+          "n": 100,
+          "cp_wer_pct": 62.51,
+          "word_acc_pct": 37.49,
+          "tcp_wer_pct": 63.04,
+          "der_pct": 43.39,
+          "count_acc_pct": 28.0,
+          "count_mae": 1.1
+        }
+      },
+      "previews": [
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 3,
+          "pred": "[00.1-01.5] <spk1> In the top it's the number\n[01.9-03.4] <spk2> Oh right okay\n[04.6-05.1] <spk2> Thanks\n[06.8-07.5] <spk3> Yeah and\n[07.3-08.3] <spk1> So we're d b two\n[07.5-07.9] <spk3> yeah\n[08.3-11.1] <spk1> Just uh no one mic so um\n[11.4-12.1] <spk3> One chip\n[12.3-15.4] <spk1> Yeah one of them"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 3,
+          "pred": "[00.1-01.3] <spk1> Mm mm mm mm\n[05.0-06.8] <spk1> In the desktop\n[06.8-09.7] <spk1> I just typed in my documents folder\n[09.7-10.4] <spk1> My documents\n[10.4-11.5] <spk2> Oh uh here it is yes\n[17.0-18.2] <spk1> 'kay fine\n[18.5-19.0] <spk2> Okay"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 2,
+          "pred": "[00.1-02.0] <spk1> Um\n[03.9-05.4] <spk1> I can't write this thing\n[08.2-09.2] <spk1> Now we should be designing\n[10.6-12.7] <spk2> Yes\n[12.7-15.0] <spk2> After we finish the remote control we'll get to that\n[15.0-15.9] <spk2> Okay\n[16.9-17.3] <spk1> Alright\n[17.9-19.5] <spk3> Mm"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 4,
+          "pred": "[00.0-00.2] <spk1> Two\n[01.4-03.6] <spk2> The average yeah I just thought it was\n[01.7-03.5] <spk3> Of course uh\n[03.4-04.9] <spk1> Are we all rating two\n[05.3-06.8] <spk2> E E E\n[06.5-07.3] <spk1> 'Cause that would you say\n[07.3-08.2] <spk4> Yeah I just got\n[10.8-12.7] <spk4> So I worked out yeah I"
+        }
+      ]
+    },
+    {
+      "seed": 43,
+      "overall": {
+        "n": 300,
+        "cp_wer_pct": 53.05,
+        "word_acc_pct": 46.95,
+        "tcp_wer_pct": 53.4,
+        "der_pct": 37.42,
+        "count_acc_pct": 47.67,
+        "count_mae": 0.667
+      },
+      "by_source": {
+        "ami_sdm_clean": {
+          "n": 30,
+          "cp_wer_pct": 48.05,
+          "word_acc_pct": 51.95,
+          "tcp_wer_pct": 48.99,
+          "der_pct": 48.08,
+          "count_acc_pct": 40.0,
+          "count_mae": 0.7
+        },
+        "ami_sdm_overlap": {
+          "n": 70,
+          "cp_wer_pct": 61.54,
+          "word_acc_pct": 38.46,
+          "tcp_wer_pct": 61.89,
+          "der_pct": 46.88,
+          "count_acc_pct": 40.0,
+          "count_mae": 0.686
+        },
+        "libri_2spk": {
+          "n": 25,
+          "cp_wer_pct": 30.16,
+          "word_acc_pct": 69.84,
+          "tcp_wer_pct": 30.16,
+          "der_pct": 17.4,
+          "count_acc_pct": 72.0,
+          "count_mae": 0.28
+        },
+        "libri_3spk": {
+          "n": 25,
+          "cp_wer_pct": 34.86,
+          "word_acc_pct": 65.14,
+          "tcp_wer_pct": 34.86,
+          "der_pct": 20.88,
+          "count_acc_pct": 40.0,
+          "count_mae": 0.6
+        },
+        "libri_4spk": {
+          "n": 25,
+          "cp_wer_pct": 11.27,
+          "word_acc_pct": 88.73,
+          "tcp_wer_pct": 11.27,
+          "der_pct": 12.29,
+          "count_acc_pct": 92.0,
+          "count_mae": 0.08
+        },
+        "libri_5spk": {
+          "n": 25,
+          "cp_wer_pct": 20.03,
+          "word_acc_pct": 79.97,
+          "tcp_wer_pct": 20.03,
+          "der_pct": 14.65,
+          "count_acc_pct": 80.0,
+          "count_mae": 0.24
+        },
+        "notsofar_sc": {
+          "n": 100,
+          "cp_wer_pct": 64.18,
+          "word_acc_pct": 35.82,
+          "tcp_wer_pct": 64.65,
+          "der_pct": 44.86,
+          "count_acc_pct": 32.0,
+          "count_mae": 1.01
+        }
+      },
+      "previews": [
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 3,
+          "pred": "[00.1-01.5] <spk1> In the top it's the number\n[01.9-03.4] <spk2> Oh right okay\n[04.6-05.1] <spk2> Thanks\n[06.8-08.7] <spk3> So we're d b two\n[07.2-07.7] <spk1> Yeah um\n[08.7-12.1] <spk1> Just now one rec uh one chip\n[12.3-15.3] <spk3> Yeah one of them and one sample sensor example\n[15.3-15.7] <spk1>"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 3,
+          "pred": "[00.1-01.3] <spk1> Mm mm mm mm\n[05.1-06.8] <spk1> In the desktop\n[06.8-09.7] <spk1> I just typed in my documents folder\n[09.7-10.4] <spk1> My documents\n[10.4-11.4] <spk2> Oh uh here it is yes\n[16.4-18.1] <spk1> 'Kay fine\n[18.1-18.5] <spk1> Okay"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 2,
+          "pred": "[00.1-02.0] <spk1> Um\n[03.9-05.4] <spk1> I can't write this thing\n[08.3-09.3] <spk1> Now we should be designing\n[09.6-12.7] <spk2> Yes\n[13.3-15.1] <spk1> After we finish the remote control we'll get to that\n[15.1-16.2] <spk1> Okay\n[17.4-18.0] <spk1> Alright\n[18.4-19.8] <spk3> Right"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 4,
+          "pred": "[00.0-00.3] <spk1> Two\n[01.4-03.5] <spk2> The average yeah I just thought it was a two\n[01.7-03.6] <spk3> Of course uh\n[03.5-04.9] <spk1> Are you rating to be a two?\n[05.3-06.0] <spk3> A a a\n[06.6-07.4] <spk1> 'Cause that would you say\n[07.5-08.5] <spk2> Yep I just thought\n[11.4-13.3] <spk2> So I wo"
+        }
+      ]
+    },
+    {
+      "seed": 44,
+      "overall": {
+        "n": 300,
+        "cp_wer_pct": 51.3,
+        "word_acc_pct": 48.7,
+        "tcp_wer_pct": 51.54,
+        "der_pct": 36.44,
+        "count_acc_pct": 47.0,
+        "count_mae": 0.66
+      },
+      "by_source": {
+        "ami_sdm_clean": {
+          "n": 30,
+          "cp_wer_pct": 45.24,
+          "word_acc_pct": 54.76,
+          "tcp_wer_pct": 46.02,
+          "der_pct": 49.8,
+          "count_acc_pct": 33.33,
+          "count_mae": 0.767
+        },
+        "ami_sdm_overlap": {
+          "n": 70,
+          "cp_wer_pct": 57.42,
+          "word_acc_pct": 42.58,
+          "tcp_wer_pct": 57.77,
+          "der_pct": 44.66,
+          "count_acc_pct": 37.14,
+          "count_mae": 0.7
+        },
+        "libri_2spk": {
+          "n": 25,
+          "cp_wer_pct": 28.67,
+          "word_acc_pct": 71.33,
+          "tcp_wer_pct": 28.67,
+          "der_pct": 16.2,
+          "count_acc_pct": 76.0,
+          "count_mae": 0.24
+        },
+        "libri_3spk": {
+          "n": 25,
+          "cp_wer_pct": 34.86,
+          "word_acc_pct": 65.14,
+          "tcp_wer_pct": 34.86,
+          "der_pct": 21.19,
+          "count_acc_pct": 44.0,
+          "count_mae": 0.56
+        },
+        "libri_4spk": {
+          "n": 25,
+          "cp_wer_pct": 12.53,
+          "word_acc_pct": 87.47,
+          "tcp_wer_pct": 12.53,
+          "der_pct": 13.14,
+          "count_acc_pct": 88.0,
+          "count_mae": 0.12
+        },
+        "libri_5spk": {
+          "n": 25,
+          "cp_wer_pct": 21.1,
+          "word_acc_pct": 78.9,
+          "tcp_wer_pct": 21.1,
+          "der_pct": 15.61,
+          "count_acc_pct": 76.0,
+          "count_mae": 0.28
+        },
+        "notsofar_sc": {
+          "n": 100,
+          "cp_wer_pct": 62.44,
+          "word_acc_pct": 37.56,
+          "tcp_wer_pct": 62.71,
+          "der_pct": 43.37,
+          "count_acc_pct": 34.0,
+          "count_mae": 0.96
+        }
+      },
+      "previews": [
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 3,
+          "pred": "[00.1-01.5] <spk1> In the top it's the number\n[01.9-03.4] <spk2> Oh right okay\n[04.6-05.1] <spk2> Thanks\n[06.8-07.4] <spk2> Yeah and\n[07.2-08.2] <spk3> So we're d b two\n[07.8-08.2] <spk1> Yeah\n[08.2-11.3] <spk3> Just now one rec uh\n[11.5-12.1] <spk2> One chip\n[12.3-15.4] <spk3> Yeah one of them and "
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 3,
+          "pred": "[00.1-01.3] <spk1> Mm mm mm mm\n[05.0-06.4] <spk2> In the desktop\n[06.4-08.7] <spk2> I just typed in my documents\n[08.7-09.7] <spk2> Computer\n[09.2-10.0] <spk1> My documents\n[09.7-10.7] <spk2> Oh uh here it is yes\n[16.4-17.8] <spk2> 'kay fine\n[17.8-18.2] <spk2> That way"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 2,
+          "pred": "[00.1-02.0] <spk1> And\n[03.9-05.4] <spk1> I can't write this thing\n[08.2-09.2] <spk1> Now we should be designing\n[09.6-12.7] <spk2> Yes\n[12.7-15.0] <spk2> After we finish the remote control we'll get to that\n[15.0-15.7] <spk1> Okay\n[16.9-17.3] <spk1> Alright\n[17.9-19.5] <spk1> That's a good idea"
+        },
+        {
+          "source": "ami_sdm_overlap",
+          "meta_spk": 4,
+          "pred": "[00.0-00.3] <spk1> Two\n[01.4-03.5] <spk2> The average yeah I just thought it was a two\n[01.7-02.6] <spk3> Of course\n[03.0-04.5] <spk1> Are we all rating to be a two?\n[04.9-05.8] <spk3> E E E\n[06.3-07.1] <spk1> 'Cause that would you say\n[07.1-07.5] <spk2> Yep\n[07.5-08.0] <spk2> I just\n[10.7-12.5] <sp"
+        }
+      ]
+    }
+  ]
+}

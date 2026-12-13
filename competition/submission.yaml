@@ -52,7 +52,7 @@ result:
   value: 52.15
   repeats: 3
   seed: 42
-  conditions: "Measured inside stock public.ecr.aws/whitecircle/halo:blackwell-1.3.0 over vasanth009/halo-gemma4-clean-eval (300 strictly speaker/meeting-disjoint unseen clips across 7 sources, batch_size=16, max_new_tokens=384, repetition_penalty=1.08, seeds=42,43,44). Baseline is untouched google/gemma-4-E2B-it (98.37% +/- 0.21 cpWER, 77.87% +/- 0.10 DER, 5.33% exact count; 1x H100 unauthenticated rerun in 461.5s). Value is v17i_rlvr_v16g_seam_heal_l03lock_b200 (public ungated at vasanth009/gemma4-e2b-diar-halo-champion; 52.15% +/- 0.59 cpWER, 36.17% +/- 0.36 DER, 46.78% exact count; 256.9s on 1x B200; ~10.5 min on 1x H100)."
+  conditions: "Measured inside stock public.ecr.aws/whitecircle/halo:blackwell-1.3.0 over vasanth009/halo-gemma4-clean-eval (300 strictly speaker/meeting-disjoint unseen clips across 7 sources, batch_size=16, max_new_tokens=384, repetition_penalty=1.08, seeds=42,43,44). Baseline is untouched google/gemma-4-E2B-it (98.37% +/- 0.21 cpWER, 77.87% +/- 0.10 DER, 5.33% exact count; 1x H100 unauthenticated rerun in 461.5s). Value is v17i_rlvr_v16g_seam_heal_l03lock_b200 (public ungated at vasanth009/gemma4-e2b-diar-halo-champion; 52.15% +/- 0.59 cpWER, 36.17% +/- 0.36 DER, 46.78% exact count; 256.9s on 1x B200; ~10.5 min on 1x H100). Independently reproduced unauthenticated (HF_TOKEN unset) inside stock public.ecr.aws/whitecircle/halo:hopper-1.3.0 on 1x H200 in 555.2s: 51.92% +/- 0.80 cpWER, 36.97% +/- 0.40 DER, 46.89% exact count (committed in competition/artifacts/eval_v17i_unauth_3seed.json)."
   points:
     - {label: "overall cpWER % (300 clips, 3 seeds, lower is better)", baseline: 98.37, value: 52.15}
     - {label: "overall overlap-inclusive DER % (300 clips, 3 seeds, lower is better)", baseline: 77.87, value: 36.17}
@@ -76,7 +76,7 @@ optimization:
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""
+  post: "https://x.com/vasanth_sreeram/status/2132208233423216861"
 
 # ------------------------------------------------------------------------------------------------------------
 # 5. Post-training tracks                                                                         (ft-* only)
@@ -90,7 +90,7 @@ finetune:
   generated_with: []
   eval_command: "python3 -u competition/eval_diarization_stt.py --model vasanth009/gemma4-e2b-diar-halo-champion --base-model google/gemma-4-E2B-it --eval-dataset vasanth009/halo-gemma4-clean-eval --split test --seeds 42,43,44 --batch-size 16 --max-new-tokens 384 --repetition-penalty 1.08 --out-json /tmp/eval_champion_3seed.json"
   eval_data: "vasanth009/halo-gemma4-clean-eval"
-  post: ""
+  post: "https://x.com/vasanth_sreeram/status/2132208233423216861"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -98,16 +98,17 @@ finetune:
 partner:
   used: "Modal ran the stock public.ecr.aws/whitecircle/halo:blackwell-1.3.0 container as serverless GPU functions backed by persistent /vol checkpoint volumes across: 4x H200 141GB (Stage-12A Halo FSDP2 SFT over 187,734 rows in 2.6h), 1x H100 80GB (Stages 4-13 MCAR v4 + Masked PLE-32 RLVR, same-basin linear soups, OOD evaluations, and unauthenticated judge-identical verification), and 1x B200 (Stages 14-17i Conformer L0-3 Phonetic Lock + L4-11 Seam-Healing RLVR and ablations). Total Modal compute across the Halo sprint and follow-up experiments was $1,088.37 ($230.00 Halo/Starter credits + $858.37 self-funded)."
   url: "https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization"
-  video: ""
+  video: "https://x.com/vasanth_sreeram/status/2132208233423216861"
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "https://github.com/whitecircle/halo"
   - "https://huggingface.co/google/gemma-4-E2B-it"
+  - "https://huggingface.co/google/gemma-4-E4B-it"
   - "https://huggingface.co/datasets/MLCommons/peoples_speech"
   - "https://huggingface.co/datasets/facebook/voxpopuli"
   - "https://huggingface.co/datasets/speechbrain/LoquaciousSet"
@@ -117,10 +118,11 @@ builds_on:
   - "https://www.openslr.org/12"
   - "https://huggingface.co/datasets/openai/gsm8k"
 writeup: "https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization"
-artifacts: []
+artifacts:
+  - "competition/artifacts/eval_v17i_unauth_3seed.json"
 agents:
   - {name: "Antigravity", model: "gemini"}
-notes: "Multi-stage Halo post-training pipeline culminating in v17i_rlvr_v16g_seam_heal_l03lock_b200 (public ungated at vasanth009/gemma4-e2b-diar-halo-champion): Halo 1.3.0 native audio SFT (vasanth009/halo-gemma4-rich-v4-train) -> Stage-12A 4x H200 FSDP2 SFT on 187,734 rows (vasanth009/halo-gemma4-v12-modern-train) -> bridge soup v12a_soup -> PLE-32 RLVR v12d -> v13a -> online dynamic-mixing RLVR v14d/v15g/v16c/v16g -> Conformer L0-3 Phonetic Lock + L4-11 Seam-Healing RLVR v17i. All training datasets are public, ungated, and strictly speaker/meeting-disjoint from eval sets and all 3 untouched external OOD suites (0% exposure). Verified secondary metrics for v17i: 33.48% AgnWER and 8.09% FA on Halo-300 error decomposition; 31.10% DER on untouched YouTube VoxConverse (n=50; -9.34 pts vs v13a 40.44%; sibling v17h L0-5 lock hits 29.19%); 20.40% raw / 16.39% Whisper-norm WER (99.0% 1-spk) on untouched Earnings-22 (n=100); 10.64% raw / 9.01% Whisper-norm WER (100.0% 1-spk) on untouched FLEURS-en (n=100); 2.93% greedy WER (100.0% exact 1-spk, 0.0% phantom splits, 1.80% DER) on LibriSpeech test-clean; 65.70% cpWER / 35.79% DER / 54.5% exact count on 11-clip Hard Audio Lab (beating Google gemini-transcribe-1 50.93% DER and 27.3% count); 5/5 Real-World Forensic Gate PASS (Singaporean accents, exact [NO_SPEECH], exact 3/3 parallel speech separation). Additional compute used: HuggingFace Jobs Halo credits (RTX PRO 6000 for Stages v1-v5 and CPU/convention verification), Google Colab Pro/Ultra, and local Apple M3 Ultra 96GB for SOTA baseline benchmarking."
+notes: "Multi-stage Halo post-training pipeline culminating in v17i_rlvr_v16g_seam_heal_l03lock_b200 (public ungated at vasanth009/gemma4-e2b-diar-halo-champion): Halo 1.3.0 native audio SFT (vasanth009/halo-gemma4-rich-v4-train) -> Stage-12A 4x H200 FSDP2 SFT on 187,734 rows (vasanth009/halo-gemma4-v12-modern-train) -> bridge soup v12a_soup -> PLE-32 RLVR v12d -> v13a -> online dynamic-mixing RLVR v14d/v15g/v16c/v16g -> Conformer L0-3 Phonetic Lock + L4-11 Seam-Healing RLVR v17i. Independently reproduced with HF_TOKEN unset inside stock public.ecr.aws/whitecircle/halo:hopper-1.3.0 on 1x H200 in 555.2s (51.92% +/- 0.80 cpWER, 36.97% +/- 0.40 DER, 46.89% exact count; artifact at competition/artifacts/eval_v17i_unauth_3seed.json). All training datasets are public, ungated, and strictly speaker/meeting-disjoint from eval sets and all 3 untouched external OOD suites (0% exposure). Verified secondary metrics for v17i: 33.48% AgnWER and 8.09% FA on Halo-300 error decomposition; 31.10% DER on untouched YouTube VoxConverse (n=50; -9.34 pts vs v13a 40.44%; sibling v17h L0-5 lock hits 29.19%); 20.40% raw / 16.39% Whisper-norm WER (99.0% 1-spk) on untouched Earnings-22 (n=100); 10.64% raw / 9.01% Whisper-norm WER (100.0% 1-spk) on untouched FLEURS-en (n=100); 2.93% greedy WER (100.0% exact 1-spk, 0.0% phantom splits, 1.80% DER) on LibriSpeech test-clean; 65.70% cpWER / 35.79% DER / 54.5% exact count on 11-clip Hard Audio Lab (beating Google gemini-transcribe-1 50.93% DER and 27.3% count); 5/5 Real-World Forensic Gate PASS (Singaporean accents, exact [NO_SPEECH], exact 3/3 parallel speech separation). Matched 100% Halo-native 4B sister (public ungated at vasanth009/gemma4-e4b-diar-v25-halo-candidate, e4b_halo_v25_s15_sc100): trained inside Halo 1.3.0 4x H200 FSDP2 (competition/configs/gemma4-e4b-diar-v24-mega-4gpu.yaml with HALO_WRAPPER_FLCE=1 giving +55.1% throughput and -23.7 GB VRAM at 0.999802 grad cosine) on 138,105 zero-leak rows (vasanth009/halo-gemma4-e4b-v24-mega-train) + 15-step Anti-Loop RLVR (competition/run_halo_e4b_v25_hfjobs.py on vasanth009/halo-gemma4-e4b-v25-rlvr-bank, 0/790 Frozen Fortress drift), achieving 51.98% RWB-100 Whisper-norm cpWER / 30.11% DER (beats Cohere 33.48%) / 72.0% exact count (beats 30B Nemotron 69% and Cohere 69%) / 35.30% quiet far-speaker recall / 10.26% SG & global accents / 14.57% finance / 100.0% TrueCase & Punctuation / 100.0% silence refusal, 55.85% +/- 1.15 Halo-300 3-seed (54.51% / 60.99% NOTSOFAR on seed 42), 6.84% Whisper-norm (8.26% raw) FLEURS-en, 12.87% Whisper-norm (17.61% raw) Earnings-22, 31.84% VoxConverse DER, 54.5% Audio Lab exact count, and 78.0% GSM8K (+42.0 pts over Base E4B 36.0%). Additional compute used: HuggingFace Jobs Halo credits (RTX PRO 6000 for Stages v1-v5, 4x/1x H200 for E4B v22/v24/v25 and unauth 3-seed verification, cpu-upgrade for 153/153 Halo CPU/convention tests), Google Colab Pro/Ultra, and local Apple M3 Ultra 96GB for SOTA baseline benchmarking."
 limitations: "English-only training and evaluation. Single-pass inference operates on 20-30s windows, so 3-minute streaming meetings rely on chunked stitching (80.43% cpWER / 66.95% DER vs 96.36% / 99.71% base). On sparse far-field AMI/NOTSOFAR rooms, frame-level silence False Alarm (8.09% overall; 20.06% on sparse ami_sdm_clean) remains higher than dedicated acoustic-VAD diarizers such as Pyannote Precision-3 (2.75-5.05% FA), though v17i beats Pyannote Community-1 on overall 300-clip DER (36.17% vs 40.10%) and beats both Community-1 and Precision-3 by >2x on exact speaker counting while jointly producing full timestamped transcripts. Lowercase/light-punctuation training targets yield 5.3% true-case/punctuation on modern conversational audio."
 extra:
   model: "google/gemma-4-E2B-it"

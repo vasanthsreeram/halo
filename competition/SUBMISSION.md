@@ -30,7 +30,9 @@ Measured inside stock `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` over `va
 - **Per-bucket 3-seed cpWER (% ↓):** `ami_sdm_clean` `76.34 → 43.00`, `ami_sdm_overlap` `92.65 → 61.47`, `libri_2spk` `83.29 → 27.31`, `libri_3spk` `97.67 → 34.20`, `libri_4spk` `109.78 → 13.08`, `libri_5spk` `129.05 → 20.42`, `notsofar_sc` `97.79 → 62.93`
 - **3-min streaming meetings (`vasanth009/halo-gemma4-long-eval`):** cpWER `96.36% → 80.43%`, DER `99.71% → 66.95%`
 - **General reasoning (`openai/gsm8k`, n=50):** `24.0%` → **`64.0%`** (**+40.0 pts**)
+- **Independent unauthenticated reproduction (`HF_TOKEN` unset, stock `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `1× H200`, `555.2s`):** **`51.92% ± 0.80`** cpWER, **`36.97% ± 0.40`** DER, **`46.89%`** exact speaker count (committed in `competition/artifacts/eval_v17i_unauth_3seed.json`).
 - **Additional verified highlights (`v17i`):** `33.48%` AgnWER / `8.09%` FA on Halo-300; **`31.10%` DER on untouched YouTube `VoxConverse`** (`−9.34` pts vs `v13a` `40.44%`; sibling `v17h` hits `29.19%`); `20.40%` raw / `16.39%` Whisper-norm (`99.0%` 1-spk) on untouched `Earnings-22`; `10.64%` raw / `9.01%` Whisper-norm (`100.0%` 1-spk) on untouched `FLEURS-en`; **`2.93%` Clean Studio 1-Spk WER (`100.0%` 1-spk, `0.0%` phantom splits, `1.80%` DER)**; **`65.70%` cpWER / `35.79%` DER / `54.5%` exact count on the 11-clip Hard Audio Lab** (beating `gemini-transcribe-1` `50.93%` DER & `27.3%` count); and **`5/5` Real-World Forensic Gate PASS** (`[NO_SPEECH]`, Singaporean accents, exact `3/3` parallel overlap).
+- **Matched 100% Halo-native 4B sister (`vasanth009/gemma4-e4b-diar-v25-halo-candidate`, `e4b_halo_v25_s15_sc100`):** Trained inside Halo 1.3.0 `4× H200` FSDP2 (`competition/configs/gemma4-e4b-diar-v24-mega-4gpu.yaml`, `HALO_WRAPPER_FLCE=1` `+55.1%` throughput / `−23.7 GB` VRAM / `0.999802` grad cosine) on `138,105` zero-leak rows (`vasanth009/halo-gemma4-e4b-v24-mega-train`) + 15-step Anti-Loop RLVR (`competition/run_halo_e4b_v25_hfjobs.py` on `vasanth009/halo-gemma4-e4b-v25-rlvr-bank`, `0/790` Frozen Fortress drift): **`51.98%`** RWB-100 Whisper-norm cpWER / **`30.11%`** DER (beats Cohere `33.48%`) / **`72.0%`** exact count (beats 30B Nemotron `69%` & Cohere `69%`) / **`35.30%`** quiet far-speaker recall / **`10.26%`** SG & global accents / **`14.57%`** tech & finance / **`100.0%`** TrueCase & Punctuation / **`100.0%`** silence refusal, **`55.85% ± 1.15`** Halo-300 3-seed (`54.51%` / `60.99%` NOTSOFAR on seed 42), **`6.84%`** Whisper-norm (`8.26%` raw) FLEURS-en, **`12.87%`** Whisper-norm (`17.61%` raw) Earnings-22, **`31.84%`** VoxConverse DER, **`54.5%`** Audio Lab exact count, and **`78.0%`** GSM8K (`+42.0` pts over Base E4B `36.0%`).
 
 ## How to reproduce
 
@@ -44,11 +46,13 @@ python3 -u competition/eval_diarization_stt.py \
   --out-json /tmp/eval_champion_3seed.json
 ```
 
-Runs on `1× H100` (80 GB) inside stock `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` in `~11 min` per side with no tokens and zero extra installs. Full interactive writeup, Audio Lab & Platforms Used disclosure: `https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization`.
+Runs on `1× H100` (80 GB) or `1× H200` (verified in `555.2s` / `9.3 min`) inside stock `public.ecr.aws/whitecircle/halo:hopper-1.3.0` / `blackwell-1.3.0` with no tokens and zero extra installs (`competition/artifacts/eval_v17i_unauth_3seed.json`).
+- Public interactive writeup, Audio Lab & Platforms Used disclosure: `https://huggingface.co/spaces/vasanth009/halo-gemma4-e2b-diarization`
+- Public X launch post & 3-speaker demo clip: `https://x.com/vasanth_sreeram/status/2132208233423216861`
 
 ## What it builds on
 
-White Circle Halo (`https://github.com/whitecircle/halo`), Google Gemma 4 E2B (`https://huggingface.co/google/gemma-4-E2B-it`), MLCommons People's Speech, Meta VoxPopuli, SpeechBrain LoquaciousSet, Mozilla Common Voice 17, AMI Meeting Corpus, Microsoft NOTSOFAR-1, OpenSLR LibriSpeech, and OpenAI GSM8K.
+White Circle Halo (`https://github.com/whitecircle/halo`), Google Gemma 4 E2B & E4B (`https://huggingface.co/google/gemma-4-E2B-it`, `https://huggingface.co/google/gemma-4-E4B-it`), MLCommons People's Speech, Meta VoxPopuli, SpeechBrain LoquaciousSet, Mozilla Common Voice 17, AMI Meeting Corpus, Microsoft NOTSOFAR-1, OpenSLR LibriSpeech, and OpenAI GSM8K.
 
 ## Limits
 
