@@ -61,6 +61,8 @@ White Circle Halo (`https://github.com/whitecircle/halo`), Google Gemma 4 E2B & 
 
 English-only; 20–30s single-window inference requires chunked stitching on 3-minute meetings (`80.43%` cpWER / `66.95%` DER); far-field silence False Alarm (`8.09%` overall; `20.06%` on `ami_sdm_clean`) remains higher than dedicated frame-level acoustic-VAD diarizers (`Pyannote Precision-3` at `2.75–5.05%` FA); and lowercase/light-punctuation training targets yield `5.3%` true-case/punctuation on modern conversational audio.
 
+**Architectural finding & next step (breaking the 1D serialization frontier):** Overlapping multi-speaker audio is 2D (`time × speakers`), forcing any 1D autoregressive decoder to trade off utterance-sequential decoding (`v17i` E2B: clean per-speaker sentences dominating dense 3–5 speaker overlaps at `51.92%` Halo-300, but backward time jumps hurt long-form stability) against strictly forward-monotonic interleaving (`v27` E4B: zero loops, `100%` TrueCase, leading real meetings at `59.73%` NOTSOFAR / `25.50%` RWB DER / `29.89%` wild VoxConverse, but interleaving 5 simultaneous sentences inside one 1D stream adds switching overhead). Resolving both sides cleanly is a straightforward next-generation architecture: **Parallel Multi-Stream Speaker Decoding**, sharing Gemma 4's audio KV cache across `K` parallel speaker-slot decoding lanes conditioned on speaker slot embeddings so each active speaker decodes strictly forward-in-time on its own coherent grammatical stream in a single batched pass.
+
 ## Acknowledgment
 
 - Rules read and accepted by: `@vasanthsreeram`, 2026-12-09
